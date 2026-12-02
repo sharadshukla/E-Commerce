@@ -1,4 +1,4 @@
-
+﻿
 steps:
   # Step 1: Checkout GitHub repository
   - checkout: self
@@ -73,9 +73,10 @@ steps:
 
   # Step 4: Deploy Azure Infrastructure using Bicep
   - task: AzureCLI@2
-    displayName: 'Deploy Azure Infrastructure (ACR + AKS)'
+    displayName: 'Deploy Azure Infrastructure (ACR + AKS + Log Analytics)'
     env:
       AKS_ADMIN_GROUP_OBJECT_ID: $(aksAdminGroupObjectId)
+      MONITORING_ALERT_EMAIL: $(monitoringAlertEmail)
     inputs:
       azureSubscription: 'sc-az-ecommerce-wif'
       scriptType: 'pscore'
@@ -95,6 +96,11 @@ steps:
 
         Write-Host "AKS admin group object ID validation passed."
 
+        # Validate monitoring alert email
+        $alertEmail = $env:MONITORING_ALERT_EMAIL
+        if ([string]::IsNullOrWhiteSpace($alertEmail)) { throw 'Monitoring alert email was not supplied.' }
+        if ($alertEmail -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') { throw 'Monitoring alert email format is invalid.' }
+
         az deployment group create `
           --resource-group e-commerce-app `
           --name ecommerce-acr-deployment `
@@ -102,7 +108,8 @@ steps:
           --parameters `
               location=eastus `
               acrName=ecommerceregistrynew `
-              aksAdminGroupObjectId=$aksAdminGroupObjectId
+              aksAdminGroupObjectId=$aksAdminGroupObjectId `
+              alertEmail=$alertEmail
 
         if ($LASTEXITCODE -ne 0) {
             throw "Azure infrastructure deployment failed."
@@ -110,7 +117,98 @@ steps:
 
         Write-Host "Azure infrastructure deployment completed successfully!"
 
-  
+        # Verify the monitoring alert and email action group provisioned by Bicep.
+        $alert = az monitor scheduled-query show --resource-group e-commerce-app --name alert-ecommerce-container-restarts -o json | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $alert.enabled -ne $true -or $alert.severity -ne 2) {
+            throw 'Container restart alert verification failed.'
+        }
+
+        $actionGroup = az monitor action-group show --resource-group e-commerce-app --name ag-ecommerce-monitoring -o json | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $actionGroup.enabled -ne $true -or @($actionGroup.emailReceivers).Count -lt 1) {
+            throw 'Monitoring action group verification failed.'
+        }
+
+        Write-Host 'Bicep monitoring alert and email action group verified.'
+
+
+        # One authoritative onboarding path: Azure CLI creates the agent's DCR/association.
+        # Never create a second Container Insights DCR from Bicep.
+        $workspaceId = az monitor log-analytics workspace show `
+            --resource-group e-commerce-app `
+            --workspace-name law-ecommerce-aks `
+            --query id -o tsv
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($workspaceId)) {
+            throw "Log Analytics workspace lookup failed."
+        }
+
+        $settingsFile = 'infra/monitoring/data-collection-settings.json'
+        if (-not (Test-Path $settingsFile)) { throw "Missing $settingsFile" }
+        $settings = Get-Content $settingsFile -Raw | ConvertFrom-Json
+        if (-not $settings.enableContainerLogV2 -or
+            'Microsoft-ContainerLogV2' -notin @($settings.streams)) {
+            throw 'ContainerLogV2 must be enabled in data collection settings.'
+        }
+
+        $addon = az aks show `
+            --resource-group e-commerce-app `
+            --name ecommerce-aks `
+            --query 'addonProfiles.omsagent' -o json | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0) { throw 'Unable to read AKS monitoring state.' }
+
+        if ($addon.enabled -eq $true) {
+            # Fail closed: never silently accept a legacy or different monitoring setup.
+            if ($addon.config.useAADAuth -ne 'true' -or
+                $addon.config.logAnalyticsWorkspaceResourceID -ine $workspaceId) {
+                throw 'Existing Container Insights configuration does not match expected MSI/workspace. Manual reconciliation required.'
+            }
+            Write-Host 'Container Insights already enabled with managed identity.'
+        }
+        else {
+            Write-Host 'Enabling Container Insights once with MSI and explicit collection settings...'
+            az aks enable-addons `
+                --resource-group e-commerce-app `
+                --name ecommerce-aks `
+                --addons monitoring `
+                --workspace-resource-id $workspaceId `
+                --enable-msi-auth-for-monitoring `
+                --data-collection-settings $settingsFile
+            if ($LASTEXITCODE -ne 0) { throw 'Container Insights enablement failed.' }
+        }
+
+        $auth = az aks show `
+            --resource-group e-commerce-app `
+            --name ecommerce-aks `
+            --query 'addonProfiles.omsagent.config.useAADAuth' -o tsv
+        if ($LASTEXITCODE -ne 0 -or "$auth".Trim().ToLowerInvariant() -ne 'true') {
+            throw 'Container Insights managed identity authentication verification failed.'
+        }
+        $aksId = az aks show --resource-group e-commerce-app --name ecommerce-aks --query id -o tsv
+        if ($LASTEXITCODE -ne 0) { throw 'AKS ID lookup failed.' }
+        $associations = @(az monitor data-collection rule association list --resource $aksId -o json | ConvertFrom-Json)
+        if ($LASTEXITCODE -ne 0) { throw 'DCR association lookup failed.' }
+        $ci = @($associations | Where-Object { $_.name -eq 'ContainerInsightsExtension' })
+        if ($ci.Count -ne 1 -or -not $ci[0].dataCollectionRuleId) {
+            throw 'Expected exactly one Container Insights DCR association.'
+        }
+        $dcr = az resource show --ids $ci[0].dataCollectionRuleId -o json | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0) { throw 'DCR lookup failed.' }
+        $streams = @($dcr.properties.dataSources.extensions | Where-Object { $_.extensionName -eq 'ContainerInsights' } | ForEach-Object { $_.streams })
+        $flowStreams = @($dcr.properties.dataFlows | ForEach-Object { $_.streams })
+        foreach ($required in @('Microsoft-ContainerLogV2','Microsoft-KubeEvents','Microsoft-KubePodInventory')) {
+            if ($required -notin $streams -or $required -notin $flowStreams) {
+                throw "DCR is missing required stream: $required"
+            }
+        }
+        $collection = @($dcr.properties.dataSources.extensions | Where-Object { $_.extensionName -eq 'ContainerInsights' })[0].extensionSettings.dataCollectionSettings
+        if ($collection.enableContainerLogV2 -ne $true -or
+            $collection.interval -ne $settings.interval -or
+            $collection.namespaceFilteringMode -ne $settings.namespaceFilteringMode -or
+            (@($collection.namespaces) -join ',') -ne (@($settings.namespaces) -join ',')) {
+            throw 'DCR collection settings mismatch. Do not proceed with unverified monitoring.'
+        }
+        Write-Host "Container Insights MSI and generated DCR verified: $($ci[0].dataCollectionRuleId)"
+
+
   # Step 5: Bootstrap native Kubernetes RBAC
   - task: AzureCLI@2
     displayName: 'Bootstrap Kubernetes namespace and RBAC'

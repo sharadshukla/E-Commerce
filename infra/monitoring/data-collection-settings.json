@@ -1,0 +1,13 @@
+{
+  "interval": "5m",
+  "namespaceFilteringMode": "Exclude",
+  "namespaces": [
+    "kube-system"
+  ],
+  "enableContainerLogV2": true,
+  "streams": [
+    "Microsoft-ContainerLogV2",
+    "Microsoft-KubeEvents",
+    "Microsoft-KubePodInventory"
+  ]
+}
