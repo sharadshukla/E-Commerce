@@ -10,8 +10,8 @@ $ErrorActionPreference = 'Stop'
 
 $appRg = 'e-commerce-app'
 $bootstrapRg = 'ecommerce-bootstrap-rg'
-# The manually created restart alert is outside the application RG.
-$externalAlertRg = 'NetworkWatcherRG'
+# The Bicep-managed restart alert belongs to the application RG.
+$externalAlertRg = $appRg
 $restartAlertName = 'alert-ecommerce-container-restarts'
 $actionGroupName = 'ag-ecommerce-monitoring'
 $securityRg = 'ecommerce-security-rg'
@@ -246,7 +246,9 @@ if ($logAnalytics) {
 Write-Warning "Default Azure Monitor workspace ($prometheusWorkspaceName) is NOT a cleanup target. Confirm its ownership and usage separately before any deletion."
 if ($vmEntry) { Write-Host "  VM: $($vmEntry.id)"; Write-Host "  OS disk: $osDiskId" }
 foreach ($target in $netTargets) { Write-Host "  $($target.Type): $($target.Id)" }
-Write-Host "`nPRESERVED: all three RGs, $externalAlertRg and its other resources, Key Vault and PAT secret, Azure DevOps agent pool/pipelines/service connections, persistent role grants, and default/shared Azure Monitor workspace." -ForegroundColor Green
+
+Write-Host "PRESERVED: Resource groups (e-commerce-app, ecommerce-bootstrap-rg, ecommerce-security-rg), shared Key Vault and PAT secret, Azure DevOps agent pool/pipelines/service connections, persistent role grants, and default/shared Azure Monitor workspace." -ForegroundColor Green
+
 
 # Compare actual Azure resource IDs against the known deployment resources.
 # Retrieve inventory IDs as plain text to avoid nested JSON arrays.
@@ -274,14 +276,15 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # Normalize IDs before comparing.
+
 $knownAppIds = @(
     $aks.id
     $acr.id
     $logAnalytics.id
-    $restartAlerts | ForEach-Object { $_.id }
-    $actionGroups | ForEach-Object { $_.id }
-    $containerInsightsDcrs | ForEach-Object { $_.id }
-    $containerInsightsSolutions | ForEach-Object { $_.id }
+    @($restartAlerts | ForEach-Object { $_.id })
+    @($actionGroups | ForEach-Object { $_.id })
+    @($containerInsightsDcrs | ForEach-Object { $_.id })
+    @($containerInsightsSolutions | ForEach-Object { $_.id })
 ) | Where-Object {
     $_ -is [string] -and
     -not [string]::IsNullOrWhiteSpace($_)
@@ -482,12 +485,6 @@ if ($vmPrincipalId) {
         $_.principalId -eq $vmPrincipalId -and ($_.roleDefinitionId -split '/')[-1] -eq $secretUserRoleId -and $_.scope -eq $secretScope
     })
 }
-$stillKnownApp = @(
-    $leftApp | Where-Object {
-        $_.id -and
-        ([string]$_.id).TrimEnd('/').ToLowerInvariant() -in $knownAppIds
-    }
-)
 
 $stillKnownBootstrap = @(
     $leftBootstrap | Where-Object {
