@@ -1,4 +1,4 @@
-# E-Commerce v1.4.0 - Controlled infrastructure cleanup (v1.4.0 monitoring-aware)
+# E-Commerce v1.4.1 - Controlled infrastructure cleanup (Managed Prometheus + Grafana)
 # Execute locally (NOT on ecommerce-agent-vm). Preview by default.
 param(
     [Parameter(Mandatory = $true)]
@@ -21,9 +21,20 @@ $logAnalyticsName = 'law-ecommerce-aks'
 # Azure can generate either DCR name depending on onboarding/version.
 $containerInsightsDcrNames = @('MSCI-ecommerce-aks-eastus', 'MSCI-eastus-ecommerce-aks')
 $containerInsightsSolutionName = 'ContainerInsights(law-ecommerce-aks)'
-# Managed Prometheus uses a default Azure Monitor workspace outside this app RG.
-# Do NOT delete default/shared Azure Monitor workspaces automatically.
-$prometheusWorkspaceName = 'defaultazuremonitorworkspace-eus'
+# Project-owned v1.4.1 metrics observability; preserve the shared/default workspace.
+$metricsWorkspaceName = 'amw-ecommerce-aks'
+$grafanaName = 'grafana-ecommerce-aks'
+$sharedMetricsWorkspaceName = 'defaultazuremonitorworkspace-eus'
+$prometheusDataName = 'MSProm-eastus-ecommerce-aks'
+# Only recording-rule groups generated for THIS ecommerce-aks cluster are eligible.
+$expectedPromRuleNames = @(
+    'NodeRecordingRulesRuleGroup-ecommerce-aks',
+    'KubernetesRecordingRulesRuleGroup-ecommerce-aks',
+    'NodeRecordingRulesRuleGroup-Win-ecommerce-aks',
+    'NodeAndKubernetesRecordingRulesRuleGroup-Win-ecommerce-aks',
+    'UXRecordingRulesRuleGroup - -ecommerce-aks',
+    'UXRecordingRulesRuleGroup-Win - -ecommerce-aks'
+)
 $vmName = 'ecommerce-agent-vm'
 $keyVaultName = 'kv-ecommerce-agent-26641'
 $secretName = 'azdo-agent-registration-pat'
@@ -73,7 +84,7 @@ function Find-Resource {
     return @($items | Where-Object { $_.type -eq $ResourceType -and $_.name -eq $Name }) | Select-Object -First 1
 }
 
-Write-Host "`nE-Commerce v1.4.0 Infrastructure Cleanup" -ForegroundColor Cyan
+Write-Host "`nE-Commerce v1.4.1 Infrastructure Cleanup" -ForegroundColor Cyan
 $account = Get-AzJson -Arguments @('account','show')
 if ($account.id -ne $SubscriptionId) { throw "Subscription mismatch. Selected: $($account.id); expected: $SubscriptionId" }
 Write-Host "Subscription verified: $($account.name) ($SubscriptionId)"
@@ -123,6 +134,95 @@ $logAnalytics = @(
         $_.name -eq $logAnalyticsName
     }
 ) | Select-Object -First 1
+
+# Discover exact project-owned v1.4.1 resources in e-commerce-app.
+$metricsWorkspaces = @($appResources | Where-Object {
+    $_.type -eq 'Microsoft.Monitor/accounts' -and
+    $_.name -eq $metricsWorkspaceName
+})
+$grafanaInstances = @($appResources | Where-Object {
+    $_.type -eq 'Microsoft.Dashboard/grafana' -and
+    $_.name -eq $grafanaName
+})
+$prometheusDcrs = @($appResources | Where-Object {
+    $_.type -eq 'Microsoft.Insights/dataCollectionRules' -and
+    $_.name -eq $prometheusDataName
+})
+$prometheusDces = @($appResources | Where-Object {
+    $_.type -eq 'Microsoft.Insights/dataCollectionEndpoints' -and
+    $_.name -eq $prometheusDataName
+})
+$prometheusRuleGroups = @($appResources | Where-Object {
+    $_.type -eq 'Microsoft.AlertsManagement/prometheusRuleGroups' -and
+    $_.name -in $expectedPromRuleNames
+})
+if ($metricsWorkspaces.Count -gt 1 -or $grafanaInstances.Count -gt 1 -or
+    $prometheusDcrs.Count -gt 1 -or $prometheusDces.Count -gt 1 -or
+    $prometheusRuleGroups.Count -gt $expectedPromRuleNames.Count) {
+    throw 'Duplicate or unexpected Prometheus resource discovery. Refusing cleanup.'
+}
+
+
+# Recording-rule groups must reference our dedicated metrics workspace.
+# Azure may additionally scope them to the AKS cluster.
+if ($prometheusRuleGroups.Count -gt 0) {
+    if ($metricsWorkspaces.Count -ne 1 -or -not $aks) {
+        throw 'Prometheus rules found without expected workspace or AKS.'
+    }
+    $workspaceId = ([string]$metricsWorkspaces[0].id).TrimEnd('/')
+    $clusterId = ([string]$aks.id).TrimEnd('/')
+
+    foreach ($rule in $prometheusRuleGroups) {
+        $details = Get-AzJson -Arguments @(
+            'resource', 'show', '--ids', $rule.id
+        )
+        $scopes = @(
+            $details.properties.scopes |
+                Where-Object { $_ } |
+                ForEach-Object { ([string]$_).TrimEnd('/') }
+        )
+        if ($scopes.Count -lt 1 -or
+            $scopes.Count -gt 2 -or
+            $workspaceId -notin $scopes) {
+            throw "Invalid Prometheus rule scopes: $($rule.name)"
+        }
+        $unexpectedScopes = @(
+            $scopes | Where-Object {
+                $_ -ine $workspaceId -and $_ -ine $clusterId
+            }
+        )
+        if ($unexpectedScopes.Count -gt 0) {
+            throw "Unexpected Prometheus rule scope: $($rule.name)"
+        }
+
+        Write-Host "Prometheus rule ownership verified: $($rule.name)"
+    }
+}
+
+
+# Azure creates a separate managed RG for this dedicated workspace.
+# It is NOT directly deleted; its absence is verified after workspace deletion.
+$metricsManagedRg = $null
+$metricsManagedRgExists = $false
+if ($metricsWorkspaces.Count -eq 1) {
+    $region = ([string]$metricsWorkspaces[0].location).ToLowerInvariant()
+    $metricsManagedRg = "MA_${metricsWorkspaceName}_${region}_managed"
+    $exists = (& az group exists --name $metricsManagedRg -o tsv) -join ''
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect metrics-managed resource group.' }
+    $metricsManagedRgExists = ($exists.Trim().ToLowerInvariant() -eq 'true')
+    if ($metricsManagedRgExists) {
+        $managedResources = @(Get-AzJson -Arguments @('resource','list','--resource-group',$metricsManagedRg))
+        $unknownManaged = @($managedResources | Where-Object {
+            $_.type -notin @(
+                'Microsoft.Insights/dataCollectionRules',
+                'Microsoft.Insights/dataCollectionEndpoints'
+            )
+        })
+        if ($unknownManaged.Count -gt 0) {
+            throw 'Unexpected resources in the workspace-managed RG; stop for manual ownership review.'
+        }
+    }
+}
 
 $aksManagedResourceGroup = $null
 if ($aks) {
@@ -240,10 +340,16 @@ foreach ($alert in $restartAlerts) { Write-Host "  Restart alert ($externalAlert
 foreach ($group in $actionGroups) { Write-Host "  Email action group: $($group.id)" }
 foreach ($dcr in $containerInsightsDcrs) { Write-Host "  Container Insights DCR: $($dcr.id)" }
 foreach ($solution in $containerInsightsSolutions) { Write-Host "  Container Insights solution: $($solution.id)" }
+foreach ($item in $metricsWorkspaces) { Write-Host "  Azure Monitor metrics workspace: $($item.id)" }
+foreach ($item in $grafanaInstances) { Write-Host "  Azure Managed Grafana: $($item.id)" }
+foreach ($item in $prometheusDcrs) { Write-Host "  Prometheus DCR: $($item.id)" }
+foreach ($item in $prometheusDces) { Write-Host "  Prometheus DCE: $($item.id)" }
+foreach ($item in $prometheusRuleGroups) { Write-Host "  Prometheus recording-rule group: $($item.id)" }
+if ($metricsManagedRg) { Write-Host "  Managed metrics RG (verify only): $metricsManagedRg" }
 if ($logAnalytics) {
     Write-Host "  Log Analytics workspace: $($logAnalytics.id)"
 }
-Write-Warning "Default Azure Monitor workspace ($prometheusWorkspaceName) is NOT a cleanup target. Confirm its ownership and usage separately before any deletion."
+Write-Warning "Default Azure Monitor workspace ($sharedMetricsWorkspaceName) is NOT a cleanup target. Confirm its ownership and usage separately before any deletion."
 if ($vmEntry) { Write-Host "  VM: $($vmEntry.id)"; Write-Host "  OS disk: $osDiskId" }
 foreach ($target in $netTargets) { Write-Host "  $($target.Type): $($target.Id)" }
 
@@ -285,6 +391,11 @@ $knownAppIds = @(
     @($actionGroups | ForEach-Object { $_.id })
     @($containerInsightsDcrs | ForEach-Object { $_.id })
     @($containerInsightsSolutions | ForEach-Object { $_.id })
+    @($metricsWorkspaces | ForEach-Object { $_.id })
+    @($grafanaInstances | ForEach-Object { $_.id })
+    @($prometheusDcrs | ForEach-Object { $_.id })
+    @($prometheusDces | ForEach-Object { $_.id })
+    @($prometheusRuleGroups | ForEach-Object { $_.id })
 ) | Where-Object {
     $_ -is [string] -and
     -not [string]::IsNullOrWhiteSpace($_)
@@ -371,6 +482,12 @@ $cleanupTargets = @(
     foreach ($item in @($aks,$acr,$logAnalytics)) { if ($item) { [pscustomobject]@{ Label="$($item.name) ($($item.type.Split('/')[-1]))"; Id=$item.id; Kind='app' } } }
     foreach ($item in $containerInsightsSolutions) { [pscustomobject]@{ Label="Container Insights solution: $($item.name)"; Id=$item.id; Kind='app' } }
     foreach ($item in $containerInsightsDcrs) { [pscustomobject]@{ Label="Container Insights DCR: $($item.name)"; Id=$item.id; Kind='app' } }
+    foreach ($item in $metricsWorkspaces) { [pscustomobject]@{ Label="Azure Monitor workspace: $($item.name)"; Id=$item.id; Kind='app' } }
+    foreach ($item in $grafanaInstances) { [pscustomobject]@{ Label="Azure Managed Grafana: $($item.name)"; Id=$item.id; Kind='app' } }
+    foreach ($item in $prometheusDcrs) { [pscustomobject]@{ Label="Prometheus DCR: $($item.name)"; Id=$item.id; Kind='app' } }
+    foreach ($item in $prometheusDces) { [pscustomobject]@{ Label="Prometheus DCE: $($item.name)"; Id=$item.id; Kind='app' } }
+    foreach ($item in $prometheusRuleGroups) { [pscustomobject]@{ Label="Prometheus rule group: $($item.name)"; Id=$item.id; Kind='app' } }
+    if ($metricsManagedRg) { [pscustomobject]@{ Label="Metrics-managed RG: $metricsManagedRg"; Id=$null; Kind='metricsrg' } }
     if ($vmEntry) { [pscustomobject]@{ Label="Linux agent VM: $vmName"; Id=$vmEntry.id; Kind='bootstrap' } }
     if ($osDiskId) { [pscustomobject]@{ Label='Linux agent OS disk'; Id=$osDiskId; Kind='bootstrap' } }
     foreach ($item in $netTargets) { [pscustomobject]@{ Label="Agent network: $($item.Name)"; Id=$item.Id; Kind='bootstrap' } }
@@ -395,8 +512,30 @@ foreach ($role in $roleTargets) {
     Invoke-AzChecked -Arguments @('role','assignment','delete','--ids',$role.id)
 }
 
+# Stop AKS-managed Prometheus collection before removing dependent resources.
+# Azure usually deletes onboarding DCR/DCE and recording rule groups here.
+if ($aks) {
+    $aksState = Get-AzJson -Arguments @('aks','show','--resource-group',$appRg,'--name',$aksName)
+    if ($aksState.azureMonitorProfile.metrics.enabled -eq $true) {
+        if ($metricsWorkspaces.Count -ne 1) {
+            throw 'AKS metrics enabled but dedicated project metrics workspace not discovered.'
+        }
+        Write-Host 'Disabling AKS Managed Prometheus...'
+        Invoke-AzChecked -Arguments @(
+            'aks','update','--resource-group',$appRg,'--name',$aksName,
+            '--disable-azure-monitor-metrics'
+        )
+    }
+}
+
+# Remove the project Grafana instance, not any shared Grafana resource.
+foreach ($grafana in $grafanaInstances) {
+    Write-Host "Deleting Azure Managed Grafana: $($grafana.name)"
+    Invoke-AzChecked -Arguments @('grafana','delete','--resource-group',$appRg,'--name',$grafana.name,'--yes')
+}
+
 # Delete only the explicitly identified restart alert and action group.
-# Do not delete or otherwise modify the NetworkWatcherRG resource group.
+# Keep the restart alert deletion scoped to the application RG.
 foreach ($alert in $restartAlerts) {
     Write-Host "Deleting restart alert ($externalAlertRg): $($alert.name)"
     Invoke-AzChecked -Arguments @('monitor','scheduled-query','delete','--resource-group',$externalAlertRg,'--name',$alert.name,'--yes')
@@ -404,6 +543,30 @@ foreach ($alert in $restartAlerts) {
 foreach ($group in $actionGroups) {
     Write-Host "Deleting email action group: $($group.name)"
     Invoke-AzChecked -Arguments @('monitor','action-group','delete','--resource-group',$appRg,'--name',$group.name)
+}
+
+# Reconcile only the exact, pre-discovered Prometheus resources.
+# They may already be gone after disablement; never delete by broad type or prefix.
+foreach ($rule in $prometheusRuleGroups) {
+    $remaining = Find-Resource -ResourceGroup $appRg -ResourceType $rule.type -Name $rule.name
+    if ($remaining) {
+        Write-Host "Deleting remaining Prometheus recording-rule group: $($rule.name)"
+        Invoke-AzChecked -Arguments @('resource','delete','--ids',$remaining.id)
+    }
+}
+foreach ($dcr in $prometheusDcrs) {
+    $remaining = Find-Resource -ResourceGroup $appRg -ResourceType $dcr.type -Name $dcr.name
+    if ($remaining) {
+        Write-Host "Deleting remaining Prometheus DCR: $($dcr.name)"
+        Invoke-AzChecked -Arguments @('resource','delete','--ids',$remaining.id)
+    }
+}
+foreach ($dce in $prometheusDces) {
+    $remaining = Find-Resource -ResourceGroup $appRg -ResourceType $dce.type -Name $dce.name
+    if ($remaining) {
+        Write-Host "Deleting remaining Prometheus DCE: $($dce.name)"
+        Invoke-AzChecked -Arguments @('resource','delete','--ids',$remaining.id)
+    }
 }
 
 if ($aks) {
@@ -431,6 +594,17 @@ foreach ($dcr in $containerInsightsDcrs) {
         Invoke-AzChecked -Arguments @('resource','delete','--ids',$remaining.id)
     }
 }
+# Delete the dedicated metrics workspace only after Grafana/AKS and their rules.
+# Azure owns removal of its MA_* managed resource group.
+foreach ($workspace in $metricsWorkspaces) {
+    Write-Host "Deleting dedicated Azure Monitor workspace: $($workspace.name)"
+    Invoke-AzChecked -Arguments @(
+        'monitor','account','delete','--resource-group',$appRg,
+        '--name',$workspace.name,
+        '--yes'
+    )
+}
+
 if ($logAnalytics) {
     Write-Host "Deleting disposable Log Analytics workspace..."
 
@@ -504,15 +678,22 @@ if ($aksManagedResourceGroup) {
     if ($LASTEXITCODE -ne 0) { throw 'Failed to verify AKS-managed resource group deletion.' }
     if ($mcExists -eq 'true') { throw "AKS-managed resource group still exists: $aksManagedResourceGroup" }
 }
-Write-Host 'App RG empty; external restart alert, targeted bootstrap resources, agent registration, temporary RBAC assignment and AKS-managed RG verified removed.' -ForegroundColor Green
-Write-Warning "This does not prove subscription-wide cleanup. Check the default Azure Monitor workspace ($prometheusWorkspaceName), Prometheus DCR/DCRA and recording rule groups, monitoring alerts/action groups, and any other out-of-scope resource groups separately."
+if ($metricsManagedRg) {
+    $metricsRgRemains = (& az group exists --name $metricsManagedRg -o tsv) -join ''
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to verify metrics-managed RG deletion.' }
+    if ($metricsRgRemains.Trim().ToLowerInvariant() -ne 'false') {
+        throw "Metrics-managed RG still exists: $metricsManagedRg"
+    }
+}
+Write-Host 'Application RG empty; project-owned resources, agent, and managed RG targets verified removed.' -ForegroundColor Green
+Write-Warning "This does not prove subscription-wide cleanup. Check the default Azure Monitor workspace ($sharedMetricsWorkspaceName), Prometheus DCR/DCRA and recording rule groups, monitoring alerts/action groups, and any other out-of-scope resource groups separately."
 
 }
 finally {
     Write-Host "`n========== VERIFIED CLEANUP REPORT ==========" -ForegroundColor Cyan
     $inventoryErrors = @()
     $finalApp = @(); $finalBootstrap = @(); $finalAlerts = @(); $finalAgents = @(); $finalRoles = @()
-    $appOk = $false; $bootstrapOk = $false; $alertsOk = $false; $agentsOk = $false; $rolesOk = $false; $aksRgOk = $false
+    $appOk = $false; $bootstrapOk = $false; $alertsOk = $false; $agentsOk = $false; $rolesOk = $false; $aksRgOk = $false; $metricsRgOk = $false; $metricsRgExists = $null
     try { $finalApp = @(Get-AzJson -Arguments @('resource','list','--resource-group',$appRg)); $appOk = $true } catch { $inventoryErrors += "App RG: $_" }
     try { $finalBootstrap = @(Get-AzJson -Arguments @('resource','list','--resource-group',$bootstrapRg)); $bootstrapOk = $true } catch { $inventoryErrors += "Bootstrap RG: $_" }
     try { $finalAlerts = @(Get-AzJson -Arguments @('monitor','scheduled-query','list','--resource-group',$externalAlertRg)); $alertsOk = $true } catch { $inventoryErrors += "Alert RG: $_" }
@@ -526,6 +707,14 @@ finally {
         $aksRgOk = $true
     } catch { $inventoryErrors += "AKS-managed RG: $_" }
 
+    try {
+        if ($metricsManagedRg) {
+            $metricsRgExists = (& az group exists --name $metricsManagedRg -o tsv) -join ''
+            if ($LASTEXITCODE -ne 0) { throw 'Metrics-managed RG lookup failed' }
+        }
+        $metricsRgOk = $true
+    } catch { $inventoryErrors += "Metrics-managed RG: $_" }
+
     $reportFailed = $false
     foreach ($target in $cleanupTargets) {
         $status = 'UNKNOWN'
@@ -537,6 +726,7 @@ finally {
             'agent' { if ($agentsOk) { $status = if (@($finalAgents | Where-Object { $_.name -eq $agentName }).Count) { 'REMAINING' } else { 'REMOVED' } } }
             'role' { if ($rolesOk) { $status = if (@($finalRoles | Where-Object { $_.id -eq $target.Id }).Count) { 'REMAINING' } else { 'REMOVED' } } }
             'aksrg' { if ($aksRgOk) { $status = if ($aksRgExists -eq 'true') { 'REMAINING' } else { 'REMOVED' } } }
+            'metricsrg' { if ($metricsRgOk) { $status = if ($metricsRgExists.Trim().ToLowerInvariant() -eq 'false') { 'REMOVED' } else { 'REMAINING' } } }
         }
         Write-Host "  [$status] $($target.Label)"
         if ($status -ne 'REMOVED') { $reportFailed = $true }
