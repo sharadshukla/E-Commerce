@@ -7,6 +7,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$executionTimer = [System.Diagnostics.Stopwatch]::StartNew()
 
 $appRg = 'e-commerce-app'
 $bootstrapRg = 'ecommerce-bootstrap-rg'
@@ -741,3 +742,6 @@ finally {
     else { Write-Host 'All discovered targets verified removed. Shared resources were outside cleanup scope.' -ForegroundColor Green }
     Write-Host '============================================'
 }
+
+$executionTimer.Stop()
+Write-Host "`nCleanup workflow elapsed time: $($executionTimer.Elapsed.ToString('hh\:mm\:ss'))" -ForegroundColor Cyan

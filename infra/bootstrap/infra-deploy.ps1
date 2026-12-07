@@ -1,6 +1,7 @@
 # infra/bootstrap/deploy-agent.ps1
 
 $ErrorActionPreference = "Stop"
+$executionTimer = [System.Diagnostics.Stopwatch]::StartNew()
 
 # Deployment configuration
 $resourceGroup = "ecommerce-bootstrap-rg"
@@ -468,7 +469,7 @@ Wait-EcommerceMasterPipeline -RunId $masterRunId
 # an otherwise successful master pipeline deployment.
 
 Write-Host "`n===============================================" -ForegroundColor Green
-Write-Host " E-Commerce v1.3.0 - Deployment Successful!" -ForegroundColor Green
+Write-Host " E-Commerce v1.4.1 - Deployment Successful!" -ForegroundColor Green
 Write-Host "===============================================" -ForegroundColor Green
 
 Write-Host "`nApplication endpoint discovery:"
@@ -561,3 +562,87 @@ finally {
             -Force -ErrorAction SilentlyContinue
     }
 }
+
+
+# Show the Managed Grafana endpoint even when Robot Shop URL discovery failed.
+# Dashboard operations use the local Azure CLI session (Entra group member),
+# not the Azure DevOps deployment service principal.
+Write-Host "`nAZURE MANAGED GRAFANA" -ForegroundColor Green
+$grafanaUrl = & az grafana show `
+    --resource-group e-commerce-app `
+    --name grafana-ecommerce-aks `
+    --query 'properties.endpoint' -o tsv
+$grafanaLookupExit = $LASTEXITCODE
+if ($grafanaLookupExit -ne 0 -or [string]::IsNullOrWhiteSpace(($grafanaUrl -join '').Trim())) {
+    throw 'Infrastructure deployed, but Grafana endpoint lookup failed.'
+}
+Write-Host (($grafanaUrl -join '').Trim()) -ForegroundColor Cyan
+
+# Reproducible dashboard bootstrap: resolve the live Prometheus data source UID,
+# rather than assuming a UID from the previously deleted Grafana instance.
+$dashboardPath = Join-Path $repoRoot 'docs/grafana/ecommerce-aks-workload-dashboard.json'
+if (-not (Test-Path -LiteralPath $dashboardPath)) {
+    throw "Infrastructure deployed, but the dashboard export is missing: $dashboardPath"
+}
+$dashboard = Get-Content -LiteralPath $dashboardPath -Raw | ConvertFrom-Json
+if (@($dashboard.panels).Count -ne 4 -or [string]::IsNullOrWhiteSpace($dashboard.uid)) {
+    throw 'Dashboard export must contain exactly four panels and a stable UID.'
+}
+
+Write-Host "`nDiscovering Managed Prometheus data source..."
+$sourceOutput = & az grafana data-source list `
+    --resource-group e-commerce-app --name grafana-ecommerce-aks -o json
+if ($LASTEXITCODE -ne 0) {
+    throw 'Infrastructure deployed, but Grafana data-source discovery failed. Check Grafana Admin access for the signed-in Entra user.'
+}
+$sources = @(($sourceOutput -join "`n") | ConvertFrom-Json)
+$promSources = @($sources | Where-Object {
+    $_.type -eq 'prometheus' -and
+    ($_.name -like '*amw-ecommerce-aks*' -or $_.uid -eq 'amw-ecommerce-aks')
+})
+if ($promSources.Count -ne 1 -or [string]::IsNullOrWhiteSpace($promSources[0].uid)) {
+    throw "Expected one Managed Prometheus source for amw-ecommerce-aks, found $($promSources.Count)."
+}
+$sourceUid = [string]$promSources[0].uid
+foreach ($panel in @($dashboard.panels)) {
+    if ($panel.datasource -and $panel.datasource.type -eq 'prometheus') {
+        $panel.datasource.uid = $sourceUid
+    }
+    foreach ($target in @($panel.targets)) {
+        if ($target.datasource -and $target.datasource.type -eq 'prometheus') {
+            $target.datasource.uid = $sourceUid
+        }
+    }
+}
+$dashboard.time.from = 'now-1h'
+$dashboard.time.to = 'now'
+
+# Keep the checked-in JSON unchanged; use a temporary, environment-resolved copy.
+$temporaryDashboard = Join-Path ([System.IO.Path]::GetTempPath()) `
+    "ecommerce-grafana-$([guid]::NewGuid().ToString('N')).json"
+try {
+    $dashboard | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $temporaryDashboard -Encoding utf8
+    Write-Host 'Importing the four-panel Grafana dashboard...'
+    & az grafana dashboard import `
+        --resource-group e-commerce-app --name grafana-ecommerce-aks `
+        --definition "@$temporaryDashboard" --overwrite true --output none
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Grafana dashboard import failed. Check the signed-in user Grafana Admin role and data-source permissions.'
+    }
+    $importedJson = & az grafana dashboard show `
+        --resource-group e-commerce-app --name grafana-ecommerce-aks `
+        --dashboard $dashboard.uid -o json
+    if ($LASTEXITCODE -ne 0) { throw 'Grafana dashboard import could not be verified.' }
+    $imported = ($importedJson -join "`n") | ConvertFrom-Json
+    $verifiedDashboard = if ($imported.dashboard) { $imported.dashboard } else { $imported }
+    if (@($verifiedDashboard.panels).Count -ne 4 -or $verifiedDashboard.uid -ne $dashboard.uid) {
+        throw 'Imported Grafana dashboard UID or panel count does not match the source-controlled export.'
+    }
+    Write-Host "Grafana dashboard imported and verified: 4 panels (UID: $($dashboard.uid))." -ForegroundColor Green
+}
+finally {
+    Remove-Item -LiteralPath $temporaryDashboard -Force -ErrorAction SilentlyContinue
+}
+
+$executionTimer.Stop()
+Write-Host "`nDeployment workflow completed. Total elapsed time: $($executionTimer.Elapsed.ToString('hh\:mm\:ss'))" -ForegroundColor Green
