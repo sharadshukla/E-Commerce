@@ -117,6 +117,9 @@ output metricsWorkspaceId string? = (deployAks && deployMetricsWorkspace)
 @description('Name of the Azure Managed Grafana instance')
 param grafanaName string = 'grafana-ecommerce-aks'
 
+@description('Object ID of the persistent Microsoft Entra security group for Grafana administrators')
+param grafanaAdminGroupObjectId string = ''
+
 // Grafana is deployed only when the metrics workspace is enabled.
 module managedGrafana './modules/managed-grafana.bicep' = if (deployAks && deployMetricsWorkspace) {
   name: 'managed-grafana-deployment'
@@ -125,6 +128,7 @@ module managedGrafana './modules/managed-grafana.bicep' = if (deployAks && deplo
     location: location
     metricsWorkspaceName: metricsWorkspaceName
     metricsWorkspaceId: metricsWorkspace!.outputs.workspaceId
+    grafanaAdminGroupObjectId: grafanaAdminGroupObjectId
   }
 }
 

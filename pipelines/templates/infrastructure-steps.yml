@@ -78,6 +78,7 @@ steps:
       AKS_ADMIN_GROUP_OBJECT_ID: $(aksAdminGroupObjectId)
       MONITORING_ALERT_EMAIL: $(monitoringAlertEmail)
       DEPLOY_METRICS_WORKSPACE: $(deployMetricsWorkspace)
+      GRAFANA_ADMIN_GROUP_OBJECT_ID: $(grafanaAdminGroupObjectId)
     inputs:
       azureSubscription: 'sc-az-ecommerce-wif'
       scriptType: 'pscore'
@@ -108,6 +109,13 @@ steps:
             throw 'deployMetricsWorkspace must be true or false.'
         }
 
+        # Required only when deploying the dedicated metrics workspace/Grafana.
+        $grafanaAdminGroupObjectId = "$env:GRAFANA_ADMIN_GROUP_OBJECT_ID".Trim()
+        if ($deployMetrics -eq 'true' -and
+            $grafanaAdminGroupObjectId -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
+            throw 'grafanaAdminGroupObjectId must be the GUID object ID of the Grafana administrators Entra group.'
+        }
+
         az deployment group create `
           --resource-group e-commerce-app `
           --name ecommerce-acr-deployment `
@@ -117,13 +125,37 @@ steps:
               acrName=ecommerceregistrynew `
               aksAdminGroupObjectId=$aksAdminGroupObjectId `
               alertEmail=$alertEmail `
-              deployMetricsWorkspace=$deployMetrics
+              deployMetricsWorkspace=$deployMetrics `
+              grafanaAdminGroupObjectId=$grafanaAdminGroupObjectId
 
         if ($LASTEXITCODE -ne 0) {
             throw "Azure infrastructure deployment failed."
         }
 
         Write-Host "Azure infrastructure deployment completed successfully!"
+
+        # Verify the Grafana Admin assignment at the newly created Grafana scope.
+        # A missing role usually means the pipeline identity's conditional RBAC
+        # Administrator delegation does not allow Grafana Admin to Group.
+        if ($deployMetrics -eq 'true') {
+            $grafanaId = az grafana show `
+                --resource-group e-commerce-app `
+                --name grafana-ecommerce-aks `
+                --query id -o tsv
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($grafanaId)) {
+                throw 'Azure Managed Grafana resource lookup failed.'
+            }
+
+            $assignmentCount = az role assignment list `
+                --scope $grafanaId `
+                --role 'Grafana Admin' `
+                --query "[?principalId=='$grafanaAdminGroupObjectId'] | length(@)" `
+                -o tsv
+            if ($LASTEXITCODE -ne 0 -or "$assignmentCount".Trim() -ne '1') {
+                throw 'Grafana Admin role assignment to the configured Entra group was not verified.'
+            }
+            Write-Host 'Grafana Admin group access verified at Grafana resource scope.'
+        }
 
         # Verify the monitoring alert and email action group provisioned by Bicep.
         $alert = az monitor scheduled-query show --resource-group e-commerce-app --name alert-ecommerce-container-restarts -o json | ConvertFrom-Json
