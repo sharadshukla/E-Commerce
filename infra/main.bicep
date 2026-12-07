@@ -92,3 +92,42 @@ module monitoringAlerts './modules/monitoring-alerts.bicep' = if (deployAks) {
     alertEmail: alertEmail
   }
 }
+
+// Provision a dedicated Azure Monitor workspace for AKS Managed Prometheus metrics
+@description('Enable deployment of the dedicated Prometheus metrics workspace')
+param deployMetricsWorkspace bool = false
+
+@description('Name of the Azure Monitor workspace for Prometheus metrics')
+param metricsWorkspaceName string = 'amw-ecommerce-aks'
+
+module metricsWorkspace './modules/azure-monitor-workspace.bicep' =
+if (deployAks && deployMetricsWorkspace) {
+  name: 'azure-monitor-workspace-deployment'
+  params: {
+    workspaceName: metricsWorkspaceName
+    location: location
+  }
+}
+
+output metricsWorkspaceId string? = (deployAks && deployMetricsWorkspace)
+? metricsWorkspace!.outputs.workspaceId : null
+
+// Provision Azure Managed Grafana for Prometheus metrics visualization.
+// Grafana uses its managed identity to access the dedicated metrics workspace.
+@description('Name of the Azure Managed Grafana instance')
+param grafanaName string = 'grafana-ecommerce-aks'
+
+// Grafana is deployed only when the metrics workspace is enabled.
+module managedGrafana './modules/managed-grafana.bicep' = if (deployAks && deployMetricsWorkspace) {
+  name: 'managed-grafana-deployment'
+  params: {
+    grafanaName: grafanaName
+    location: location
+    metricsWorkspaceName: metricsWorkspaceName
+    metricsWorkspaceId: metricsWorkspace!.outputs.workspaceId
+  }
+}
+
+output managedGrafanaId string? = (deployAks && deployMetricsWorkspace)
+  ? managedGrafana!.outputs.grafanaId
+  : null

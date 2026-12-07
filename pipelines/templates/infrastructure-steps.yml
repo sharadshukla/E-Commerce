@@ -77,6 +77,7 @@ steps:
     env:
       AKS_ADMIN_GROUP_OBJECT_ID: $(aksAdminGroupObjectId)
       MONITORING_ALERT_EMAIL: $(monitoringAlertEmail)
+      DEPLOY_METRICS_WORKSPACE: $(deployMetricsWorkspace)
     inputs:
       azureSubscription: 'sc-az-ecommerce-wif'
       scriptType: 'pscore'
@@ -101,6 +102,12 @@ steps:
         if ([string]::IsNullOrWhiteSpace($alertEmail)) { throw 'Monitoring alert email was not supplied.' }
         if ($alertEmail -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') { throw 'Monitoring alert email format is invalid.' }
 
+        $deployMetrics = "$env:DEPLOY_METRICS_WORKSPACE".Trim().ToLowerInvariant()
+
+        if ($deployMetrics -notin @('true', 'false')) {
+            throw 'deployMetricsWorkspace must be true or false.'
+        }
+
         az deployment group create `
           --resource-group e-commerce-app `
           --name ecommerce-acr-deployment `
@@ -109,7 +116,8 @@ steps:
               location=eastus `
               acrName=ecommerceregistrynew `
               aksAdminGroupObjectId=$aksAdminGroupObjectId `
-              alertEmail=$alertEmail
+              alertEmail=$alertEmail `
+              deployMetricsWorkspace=$deployMetrics
 
         if ($LASTEXITCODE -ne 0) {
             throw "Azure infrastructure deployment failed."
@@ -208,6 +216,58 @@ steps:
         }
         Write-Host "Container Insights MSI and generated DCR verified: $($ci[0].dataCollectionRuleId)"
 
+
+        # Enable Managed Prometheus against the dedicated Azure Monitor workspace.
+        if ($deployMetrics -eq 'true') {
+            $metricsWorkspaceId = az monitor account show `
+                --resource-group e-commerce-app `
+                --name amw-ecommerce-aks `
+                --query id -o tsv
+
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($metricsWorkspaceId)) {
+                throw 'Dedicated Azure Monitor workspace lookup failed.'
+            }
+
+            # Do not silently reuse an existing Prometheus configuration.
+            $metricsEnabled = az aks show `
+                --resource-group e-commerce-app `
+                --name ecommerce-aks `
+                --query 'azureMonitorProfile.metrics.enabled' -o tsv
+
+            if ($LASTEXITCODE -ne 0) {
+                throw 'Unable to read AKS Managed Prometheus state.'
+            }
+
+            if ("$metricsEnabled".Trim().ToLowerInvariant() -eq 'true') {
+                throw 'Managed Prometheus is already enabled. Verify its workspace association before proceeding.'
+            }
+
+            Write-Host 'Enabling Managed Prometheus on AKS...'
+
+            az aks update `
+                --resource-group e-commerce-app `
+                --name ecommerce-aks `
+                --enable-azure-monitor-metrics `
+                --azure-monitor-workspace-resource-id $metricsWorkspaceId
+
+            if ($LASTEXITCODE -ne 0) {
+                throw 'Managed Prometheus enablement failed.'
+            }
+
+            $metricsState = az aks show `
+                --resource-group e-commerce-app `
+                --name ecommerce-aks `
+                --query 'azureMonitorProfile.metrics.enabled' -o tsv
+
+            if ($LASTEXITCODE -ne 0 -or "$metricsState".Trim().ToLowerInvariant() -ne 'true') {
+                throw 'Managed Prometheus enablement verification failed.'
+            }
+
+            Write-Host 'Managed Prometheus enabled. Metrics ingestion remains to be verified.'
+        }
+        else {
+            Write-Host 'Managed Prometheus deployment disabled for this run.'
+        }
 
   # Step 5: Bootstrap native Kubernetes RBAC
   - task: AzureCLI@2
