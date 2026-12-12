@@ -1,6 +1,7 @@
-# infra/bootstrap/deploy-agent.ps1
+# infra/bootstrap/infra-deploy.ps1
 
 $ErrorActionPreference = "Stop"
+$executionTimer = [System.Diagnostics.Stopwatch]::StartNew()
 
 # Deployment configuration
 $resourceGroup = "ecommerce-bootstrap-rg"
@@ -205,7 +206,7 @@ function Wait-EcommerceMasterPipeline {
 
         if ($run.status -eq 'completed') {
             if ($run.result -eq 'succeeded') {
-                Write-Host "Master pipeline completed successfully."
+                Write-Host 'Master pipeline completed successfully.' -ForegroundColor Green
                 return
             }
 
@@ -468,7 +469,7 @@ Wait-EcommerceMasterPipeline -RunId $masterRunId
 # an otherwise successful master pipeline deployment.
 
 Write-Host "`n===============================================" -ForegroundColor Green
-Write-Host " E-Commerce v1.3.0 - Deployment Successful!" -ForegroundColor Green
+Write-Host " E-Commerce v1.4.1 - Deployment Successful!" -ForegroundColor Green
 Write-Host "===============================================" -ForegroundColor Green
 
 Write-Host "`nApplication endpoint discovery:"
@@ -561,3 +562,74 @@ finally {
             -Force -ErrorAction SilentlyContinue
     }
 }
+
+# Show the Managed Grafana endpoint even when Robot Shop URL discovery failed.
+# Dashboard operations use the local Azure CLI session (Entra group member),
+# not the Azure DevOps deployment service principal.
+Write-Host "`nAZURE MANAGED GRAFANA" -ForegroundColor Green
+$grafanaUrl = & az grafana show `
+    --resource-group e-commerce-app `
+    --name grafana-ecommerce-aks `
+    --query 'properties.endpoint' -o tsv
+$grafanaLookupExit = $LASTEXITCODE
+if ($grafanaLookupExit -ne 0 -or [string]::IsNullOrWhiteSpace(($grafanaUrl -join '').Trim())) {
+    throw 'Infrastructure deployed, but Grafana endpoint lookup failed.'
+}
+Write-Host (($grafanaUrl -join '').Trim()) -ForegroundColor Cyan
+
+# Import the source-controlled Grafana dashboard directly.
+$dashboardPath = Join-Path $repoRoot `
+    'docs/grafana/ecommerce-aks-workload-dashboard.json'
+
+if (-not (Test-Path -LiteralPath $dashboardPath)) {
+    throw "Dashboard export is missing: $dashboardPath"
+}
+
+$dashboard = Get-Content -LiteralPath $dashboardPath `
+    -Raw -Encoding UTF8 | ConvertFrom-Json
+
+if (@($dashboard.panels).Count -ne 4 -or
+    [string]::IsNullOrWhiteSpace($dashboard.uid)) {
+    throw 'Dashboard export must contain exactly four panels and a stable UID.'
+}
+
+Write-Host 'Importing the four-panel Grafana dashboard...'
+
+& az grafana dashboard import `
+    --resource-group e-commerce-app `
+    --name grafana-ecommerce-aks `
+    --definition $dashboardPath --overwrite true -o json
+
+if ($LASTEXITCODE -ne 0) {
+    throw 'Grafana dashboard import failed.'
+}
+
+# Verify the imported dashboard.
+$importedJson = & az grafana dashboard show `
+    --resource-group e-commerce-app `
+    --name grafana-ecommerce-aks `
+    --dashboard $dashboard.uid -o json
+
+if ($LASTEXITCODE -ne 0) {
+    throw 'Grafana dashboard import could not be verified.'
+}
+
+$imported = ($importedJson -join "`n") | ConvertFrom-Json
+
+$verifiedDashboard = if ($imported.dashboard) {
+    $imported.dashboard
+} else {
+    $imported
+}
+
+if (@($verifiedDashboard.panels).Count -ne 4 -or
+    $verifiedDashboard.uid -ne $dashboard.uid) {
+    throw 'Imported Grafana dashboard UID or panel count does not match the source-controlled export.'
+}
+
+Write-Host "Grafana dashboard imported successfully: 4 panels verified (UID: $($dashboard.uid))." -ForegroundColor Green
+
+$executionTimer.Stop()
+Write-Host "`nDeployment workflow completed. Total elapsed time: $($executionTimer.Elapsed.ToString('hh\:mm\:ss'))" -ForegroundColor Green
+
+Write-Host 'End-to-end infrastructure and application deployment completed successfully.' -ForegroundColor Green
