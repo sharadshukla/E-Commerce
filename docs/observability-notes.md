@@ -1,133 +1,131 @@
-# E-Commerce v1.4.1 — Managed Prometheus and Grafana
+# v1.4.1 Observability Notes
 
-This document records the implementation and verification state of the v1.4.1 metrics-observability milestone. The v1.4.0 logging and alerting baseline is in [observability-v1.4.0-notes.md](observability-v1.4.0-notes.md).
+The v1.4.1 observability work adds managed metrics collection and visualization to the Azure E-Commerce platform. These notes explain the design, its integration with the existing logging path, the dashboard-import challenge, and the verified outcome.
 
 ## Contents
 
-- [Scope and status](#scope-and-status)
-- [Architecture and resource ownership](#architecture-and-resource-ownership)
-- [Pipeline configuration](#pipeline-configuration)
-- [Dashboard import](#dashboard-import)
-- [Authorization model](#authorization-model)
-- [Deployment and cleanup behavior](#deployment-and-cleanup-behavior)
-- [Verification evidence](#verification-evidence)
-- [Engineering learnings](#engineering-learnings)
-- [Operational checks and limitations](#operational-checks-and-limitations)
+- [Why metrics observability](#why-metrics-observability)
+- [Architecture and data flow](#architecture-and-data-flow)
+- [Provisioning and access](#provisioning-and-access)
+- [Dashboard and import workflow](#dashboard-and-import-workflow)
+- [The import challenge and resolution](#the-import-challenge-and-resolution)
+- [Validation and outcome](#validation-and-outcome)
+- [Cleanup behavior and lesson](#cleanup-behavior-and-lesson)
+- [Operational requirements and limits](#operational-requirements-and-limits)
 
-## Scope and status
+## Why metrics observability
 
-v1.4.1 adds a dedicated Azure Monitor Workspace, AKS Managed Prometheus, Azure Managed Grafana, and a reusable four-panel dashboard. It extends Container Insights; it does not replace Log Analytics or the v1.4.0 log collection and alerting.
+The v1.4.0 milestone established Container Insights, Log Analytics, KQL investigations, and restart alerting. v1.4.1 extends that foundation with Prometheus metrics and Grafana for workload readiness and resource usage. The paths remain separate: logs and Kubernetes inventory go to Log Analytics, while metrics go to Azure Monitor Workspace (AMW).
 
-| Item | Implementation | Evidence/status |
-|---|---|---|
-| Azure Monitor Workspace | Bicep creates it when metrics deployment is enabled. | Provisioned previously; metrics ingestion validated. |
-| AKS Managed Prometheus | Infrastructure pipeline enables it and associates the project workspace. | Metrics ingestion validated. |
-| Azure Managed Grafana | Bicep creates it with a system-assigned identity and workspace integration. | Deployment/query access previously validated. |
-| Grafana Admin access | Bicep assigns Grafana Admin to the configured persistent Entra group. | Group authorization previously validated. |
-| Four-panel dashboard | Source JSON is docs/grafana/ecommerce-aks-workload-dashboard.json. | Manually imported; all panels showed live metrics. |
-| Automated dashboard import | infra-deploy.ps1 imports the original JSON by absolute path and verifies dashboard UID and panel count. | Operator confirmed fresh end-to-end import and live panel verification after the latest change. |
-| Grafana endpoint | infra-deploy.ps1 queries and prints the endpoint. | Visible in the supplied deployment screenshot. |
-| Deployment duration | Script prints elapsed time on success. | Operator confirmed successful deployment duration output. |
-| Cleanup | Script targets AKS, ACR, monitoring, agent, and supporting ephemeral resources. | Operator confirmed successful cleanup retest after the workspace-delete --yes change; 26 discovered targets were removed with shared resources preserved. |
+This separation avoids treating metrics and logs as the same data source. It also makes the ownership clear: the Azure Monitor Agent handles Container Insights, AKS Managed Prometheus collects metrics, and Azure Managed Grafana queries the metrics workspace.
 
-## Architecture and resource ownership
+## Architecture and data flow
 
 ~~~mermaid
-flowchart TB
-    subgraph AKS["AKS"]
-        Workloads["Robot Shop pods"]
+flowchart TD
+    subgraph Cluster["AKS"]
+        App["Robot Shop workloads"]
+        AMA["Azure Monitor Agent"]
+        App --> AMA
     end
-    Workloads --> Scrape["Managed Prometheus collection"]
-    Scrape --> AMW["Azure Monitor Workspace<br/>amw-ecommerce-aks"]
-    AMW --> Grafana["Azure Managed Grafana<br/>system-assigned identity"]
-    Grafana --> Dashboard["Ready Pods · CPU · Memory · Restarts"]
+    App --> Prom["AKS Managed Prometheus"]
+    Prom --> AMW["Azure Monitor Workspace"]
+    AMW --> Grafana["Azure Managed Grafana"]
+    Grafana --> Dashboard["Four workload panels"]
+    AMA --> LAW["Log Analytics Workspace"]
+    LAW --> KQL["KQL investigations and restart alert"]
 ~~~
 
-Bicep in infra/main.bicep conditionally deploys the metrics workspace and Grafana when AKS and deployMetricsWorkspace are enabled. infra/modules/managed-grafana.bicep:
+Bicep provisions the dedicated workspace `amw-ecommerce-aks` and Azure Managed Grafana `grafana-ecommerce-aks` when metrics deployment is enabled. The infrastructure pipeline enables Managed Prometheus on AKS with `az aks update --enable-azure-monitor-metrics` and associates the cluster with the project workspace. Container Insights remains a separate pipeline operation and continues to send logs and Kubernetes inventory to Log Analytics.
 
-- Configures Grafana’s Azure Monitor Workspace integration.
-- Grants Grafana’s managed identity Monitoring Data Reader on the project workspace.
-- Grants Grafana Admin to the configured Entra group at the Grafana resource scope.
+## Provisioning and access
 
-The infrastructure template then uses az aks update --enable-azure-monitor-metrics to associate AKS with the workspace. Container Insights is a separate pipeline operation that sends logs and Kubernetes inventory to Log Analytics. See the [v1.4.0 notes](observability-v1.4.0-notes.md) for its DCR, KQL, and alert details.
+The master-pipeline variable `deployMetricsWorkspace` controls whether the project AMW and Grafana are deployed. The pipeline validates it as `true` or `false`; Bicep defaults it to `false`, and v1.4.1 deployment sets it to `true`. The Grafana administrator group ID is supplied through `grafanaAdminGroupObjectId`; the persistent Entra group itself is configured outside this repository.
 
-## Pipeline configuration
-
-Set these Azure DevOps master pipeline variables before running the bootstrap:
-
-| Variable | Required value | Secret? |
+| Pipeline variable | Type | Purpose |
 |---|---|---|
-| deployMetricsWorkspace | true for v1.4.1. The pipeline accepts true/false; Bicep defaults to false. | No |
-| grafanaAdminGroupObjectId | Object ID of persistent group sg-ecommerce-grafana-admins. | No |
-| aksAdminGroupObjectId | Object ID of the AKS administrator group. | No |
-| monitoringAlertEmail | Recipient for the v1.4.0 restart alert. | Yes |
+| `deployMetricsWorkspace` | Regular | Enables the AMW and Grafana resources when set to `true`. |
+| `grafanaAdminGroupObjectId` | Regular | Object ID of the persistent Grafana Admin Entra group. |
+| `aksAdminGroupObjectId` | Regular | Object ID of the AKS administrator group used by infrastructure deployment. |
+| `monitoringAlertEmail` | Secret | Recipient for the v1.4.0 Container Insights restart alert. |
 
-The Grafana Admin group and conditional Azure DevOps role-assignment delegation are prerequisites configured outside Bicep. The pipeline identity must be authorized to create project role assignments at the required scopes. The local operator running infra-deploy.ps1 must sign in as a member of the Grafana Admin group before the post-pipeline import. Allow role-assignment propagation before deployment.
+| Identity | Access | Purpose |
+|---|---|---|
+| Infrastructure, Docker CI, and Helm CD WIF connection | `sc-az-ecommerce-wif`; scoped Azure RBAC and AKS access | Authenticates pipeline tasks without a client secret in YAML; its grants support Bicep deployment, ACR publishing, and Helm access to AKS. |
+| AKS RBAC bootstrap WIF connection | `sc-az-ecommerce-aks-bootstrap-wif`; Kubernetes API access | Authenticates the step that creates the namespace-scoped Kubernetes Role and RoleBinding. |
+| Grafana system-assigned managed identity | `Monitoring Data Reader` on AMW | Lets Grafana query the managed metrics workspace. |
+| Persistent Grafana administrator Entra group | `sg-ecommerce-grafana-admins`; `Grafana Admin` on the Grafana resource | Lets designated users manage Grafana and import dashboards. |
+| AKS kubelet managed identity | `AcrPull` on ACR | Lets AKS nodes pull the ten application images. |
+| Local Entra identity | Grafana access through Azure sign-in | The signed-in user imports the dashboard after the Azure DevOps master pipeline completes. |
 
-## Dashboard import
+Azure RBAC authorizes Azure resource operations; Kubernetes RBAC authorizes Kubernetes API operations. These controls solve different access problems. `infra-deploy.ps1` runs locally under the signed-in Azure CLI identity, which needs membership in the Grafana administrator group. The Azure DevOps pipeline does not perform the dashboard import. WIF service connections, persistent Entra groups, and conditional role-assignment delegation are prerequisites configured outside Bicep; Bicep creates the project role assignments but not the groups or prerequisite delegation.
 
-The checked-in dashboard has a stable UID and four panels:
+Before deployment, configure the WIF service connections, group memberships, role-assignment delegation, `deployMetricsWorkspace=true`, and `grafanaAdminGroupObjectId`. Allow time for Entra and Azure role assignments to propagate. These are setup prerequisites; the bootstrap automates the lifecycle after they are in place.
 
-1. **Ready Pods** — pods reporting Ready in the robot-shop namespace.
-2. **Container CPU Usage by Pod** — CPU usage rates grouped by pod.
+## Dashboard and import workflow
+
+The dashboard definition is source-controlled at [`docs/grafana/ecommerce-aks-workload-dashboard.json`](grafana/ecommerce-aks-workload-dashboard.json). It contains four panels:
+
+1. **Ready Pods** — count of ready pods in the `robot-shop` namespace.
+2. **Container CPU Usage by Pod** — CPU usage series grouped by pod.
 3. **Container Memory Usage by Pod** — working-set memory grouped by pod.
 4. **Container Restarts (15 min)** — restart increases over a 15-minute window.
 
-After the master pipeline succeeds, the local PowerShell script:
+After the master pipeline succeeds, the local PowerShell bootstrap:
 
-1. Queries and prints the Azure Managed Grafana endpoint.
-2. Locates the dashboard JSON from the repository root and checks for four panels and a UID.
-3. Reads the source JSON as UTF-8 and runs az grafana dashboard import with the resolved path and --overwrite true.
-4. Runs az grafana dashboard show and verifies the imported UID and panel count.
-5. Prints its success message and total deployment time.
+1. Reports the application and Azure Managed Grafana endpoints.
+2. Resolves the dashboard JSON path from the repository root and validates its UID and panel structure.
+3. Imports the source-controlled JSON using `az grafana dashboard import --overwrite true`.
+4. Reads the imported dashboard back and verifies its UID and four-panel count.
+5. Reports successful completion and elapsed deployment time.
 
-The final implementation does not transform a copy, rewrite the data-source UID, or create a temporary file. The dashboard JSON uses the Prometheus data-source UID amw-ecommerce-aks. That UID worked in the independent live import test and in the subsequent fresh end-to-end deployment.
+The import uses the locally authenticated Azure CLI identity, which needs Grafana Admin access. Publishing images and deploying Robot Shop are pipeline work; importing the dashboard is a local post-pipeline step.
 
-The Azure DevOps master pipeline does not import the dashboard. The local bootstrap performs this post-pipeline operation through the signed-in Azure CLI user, who must have Grafana Admin access. The operator confirmed the final import path completed during a fresh full deployment.
+**Figure 1 — Live v1.4.1 workload dashboard.** All four panels displayed data after import into the freshly provisioned Grafana instance.
 
-## Authorization model
+![Azure Managed Grafana dashboard with live AKS metrics](images/grafana-workload-dashboard-v1.4.1.webp)
 
-| Principal | Permission | Scope and purpose |
-|---|---|---|
-| Grafana managed identity | Monitoring Data Reader | Project Azure Monitor Workspace; read metrics for Grafana queries. |
-| Persistent Entra group | Grafana Admin | Project Grafana resource; designated human administrators can manage Grafana and import dashboards. |
-| AKS kubelet managed identity | AcrPull | ACR; allows AKS nodes to pull the ten app images. |
-| Azure DevOps WIF identities | Scoped Azure RBAC and Kubernetes RBAC | Pipeline operations; exact service-connection grants and conditional delegation are configured outside the repository. |
+The dashboard JSON has dashboard UID `sh5fs2d` and uses the Prometheus data-source UID `amw-ecommerce-aks`. The dashboard UID identifies the dashboard in Grafana; the data-source UID identifies the configured metrics source.
 
-Azure RBAC and Kubernetes RBAC authorize different operations. Robot Shop pods do not use Azure Workload Identity in v1.4.1.
+## The import challenge and resolution
 
-## Deployment and cleanup behavior
+The first import approach tried to make the dashboard adaptive by looking up the Prometheus data-source UID, changing the dashboard JSON in memory, writing a temporary JSON file, and importing that generated file. This introduced several failure points:
 
-The master pipeline is Infrastructure → Docker CI → Helm CD. Infrastructure provisions Azure resources and enables both monitoring paths; Docker CI publishes ten tagged images to ACR; Helm CD deploys Robot Shop and checks rollouts. The local bootstrap then discovers the application endpoint, prints Grafana’s endpoint, imports the dashboard, and reports elapsed time on successful completion.
+- Azure CLI interpreted the dashboard definition argument differently than intended in the initial import attempts.
+- Reading and writing temporary JSON introduced encoding issues, including a corrupted dashboard title.
+- Grafana could create the dashboard while the panels still failed to resolve their data source. The dashboard existed, but showed data-source errors or no metrics.
 
-Cleanup is preview-first. It preserves the three resource groups, shared Key Vault and PAT secret, Azure DevOps pool/pipelines/service connections, persistent role grants, and default/shared Azure Monitor Workspace. It targets the app cluster, ACR, project monitoring resources, Grafana, temporary agent VM/networking, and temporary VM secret-access assignment. It is not a subscription-wide deletion. If AKS deletion fails, inspect Azure operation status and remaining resources before retrying; avoid routine manual deletion of AKS-managed disks, VMSS instances, or load balancers.
+The final implementation removes JSON rewriting and temporary-file handling. It imports the original checked-in JSON from its resolved absolute path using `az grafana dashboard import --resource-group e-commerce-app --name grafana-ecommerce-aks --definition <absolute-dashboard-path> --overwrite true`, then runs `az grafana dashboard show` to verify the dashboard UID and four-panel count. The source file and configured data-source UID remain unchanged.
 
-## Verification evidence
+This implementation passed an isolated live test and a fresh end-to-end deployment. During the end-to-end run, the dashboard imported into the new Grafana instance and all four panels showed live Prometheus metrics without data-source errors.
 
-| Check | Result |
-|---|---|
-| Azure DevOps stages | Supplied screenshot shows Infrastructure, Docker CI, AKS access validation, and Helm deployment succeeded. It records commit 1eebaaa7; later branch-tip changes were limited to the local deploy script and ignore rules, not pipeline YAML. |
-| Application/Grafana endpoints | Both are visible in the supplied deployment summary screenshot. |
-| Metrics dashboard | Supplied Grafana screenshot shows Ready Pods = 12 and populated CPU, memory, and restart panels. |
-| Direct dashboard import | Operator reports the final import section was independently executed against the running infrastructure; all four panels displayed live metrics without data-source errors. |
-| Fresh deployment with final importer | Operator confirmed the importer worked with the newly provisioned Grafana instance and the final completion output was checked. |
-| Deployment duration output | Operator confirmed the successful deployment elapsed-time output. |
-| Cleanup | Operator confirmed a successful retest after the workspace deletion --yes adjustment; the cleanup removed 26 discovered targets and preserved shared resources. The elapsed-time line is reached after successful cleanup; an exception can skip it. |
+**Engineering lesson:** verify the application outcome, not only resource creation. A successful dashboard-import response is not enough; the panels must resolve the intended data source and return metrics. Testing the import independently isolated the CLI and JSON-handling problems before the full deployment was run again.
 
-## Engineering learnings
+## Validation and outcome
 
-The first import implementation dynamically resolved a Prometheus data-source UID, modified the dashboard in memory, serialized a temporary JSON, and passed that file to the CLI. This encountered CLI definition-argument handling and encoding issues; the dashboard could be created while panels showed data-source errors.
+End-to-end validation covered the full Infrastructure → Docker CI → Helm CD workflow and the post-pipeline dashboard import:
 
-The validated approach imports the original UTF-8 source JSON from its resolved absolute path using the CLI overwrite option, then checks the imported UID and panel count. It was tested independently against the live infrastructure and then verified in a fresh end-to-end deployment; all four panels showed metrics and the source file remains unchanged.
+- Ten Robot Shop application images were published to ACR.
+- Helm deployed the application to AKS, where 12 pods were ready during dashboard validation.
+- All four Grafana panels displayed live metrics without data-source errors.
+- The bootstrap reported both the public application endpoint and Azure Managed Grafana endpoint, along with successful deployment timing.
+- Guarded cleanup removed 26 discovered project targets while preserving shared resources.
 
-The practical lesson: isolate a component, test against the real service, retain the simplest validated implementation, then run it through the full deployment path.
+The root README presents the release narrative, deployment figures, and project history. This note gives the implementation detail behind the metrics path and dashboard-import lesson.
 
-## Operational checks and limitations
+## Cleanup behavior and lesson
 
-- Confirm Grafana’s workspace integration and its managed identity’s Monitoring Data Reader role at the dedicated workspace scope.
-- Confirm Managed Prometheus is enabled on AKS and associated with amw-ecommerce-aks.
-- If the dashboard imports but panels are empty, compare the dashboard UID with Grafana’s configured Prometheus data source. The final implementation intentionally does not rewrite the UID.
-- Dashboard import requires local Grafana Admin access; a successful Azure DevOps run alone does not prove the local import succeeded.
-- Cleanup is scoped to known project resources and preserves shared monitoring resources; inspect the preview before execution.
-- Dashboard import and elapsed-time messages occur after the master pipeline. If a post-pipeline operation fails, infrastructure/application deployment may have succeeded even though the bootstrap does not print its final success message.
+The cleanup script removes the project AKS cluster, ACR, dedicated Log Analytics and metrics workspaces, Container Insights and Prometheus data-collection resources, Grafana, alert resources, the temporary Linux agent VM and networking, and related temporary role assignments. It preserves the shared resource groups, Key Vault and PAT secret, Azure DevOps configuration, persistent role grants, and default/shared Azure Monitor Workspace.
 
+During cleanup validation, AKS deletion was blocked while a PVC-backed disk and LoadBalancer public IP were still attached to AKS-managed resources. Inspecting and resolving these dependencies allowed a subsequent guarded cleanup to complete. The final verification reported 26 project targets removed while shared resources remained.
+
+**Engineering lesson:** AKS cleanup is dependency-aware. When deletion stalls, inspect Azure's operation status and remaining references before retrying. Avoid routine manual deletion of AKS-managed disks, VM scale sets, or load balancers because those resources may still be managed by the cluster.
+
+## Operational requirements and limits
+
+- Keep the Grafana dashboard's Prometheus data-source UID aligned with the data source configured in Grafana. The current fixed UID passed a fresh deployment test; if the data-source configuration changes, verify the dashboard queries again.
+- Keep the Grafana managed identity's `Monitoring Data Reader` assignment scoped to the intended AMW.
+- The Grafana endpoint requires authorized Microsoft Entra sign-in and a Grafana role. The URL is an endpoint, not a credential.
+- Dashboard import runs locally after the pipeline and requires an authenticated Azure CLI session with Grafana Admin authorization.
+- Robot Shop pods do not use Azure Workload Identity. Application secret integration with Key Vault and pod-level Azure access are not part of v1.4.1.
+- The public storefront endpoint uses HTTP on port 8080. This sample deployment is for learning and demonstration, not production commerce.

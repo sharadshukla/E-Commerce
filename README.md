@@ -1,150 +1,126 @@
 # Azure Cloud-Native E-Commerce Platform
 
-**Current implementation: v1.4.1 — Azure infrastructure lifecycle, secure AKS delivery, and managed metrics observability.**
+I use the open-source [Instana Robot Shop](https://github.com/instana/robot-shop) microservices application to explore how an Azure platform can provision infrastructure, build and deploy workloads, observe their health, and clean up temporary resources. The application is a demonstration workload; my work focuses on the platform and delivery lifecycle around it.
 
-This repository extends the open-source [Instana Robot Shop](https://github.com/instana/robot-shop) microservices demo with Azure infrastructure, CI/CD, identity controls, monitoring, and cleanup automation. Robot Shop is the sample workload; this portfolio project focuses on the platform that builds, deploys, observes, and removes it. It is for learning and demonstration, not production commerce.
+**Current release: v1.4.1 — managed metrics observability with Azure Monitor and Grafana.**
 
 ## Contents
 
-- [Application and project evolution](#application-and-project-evolution)
-- [v1.4.1 capabilities](#v141-capabilities)
-- [Architecture](#architecture)
-- [Identity and access](#identity-and-access)
-- [Prerequisites and manual setup](#prerequisites-and-manual-setup)
-- [Deploy](#deploy)
-- [Application and Grafana access](#application-and-grafana-access)
-- [Cleanup](#cleanup)
-- [Verification and engineering learnings](#verification-and-engineering-learnings)
+- [Project evolution](#project-evolution)
+- [What I added in v1.4.1](#what-i-added-in-v141)
+- [Architecture and workflow](#architecture-and-workflow)
+- [Identity and access decisions](#identity-and-access-decisions)
+- [Deployment prerequisites](#deployment-prerequisites)
+- [Run the platform](#run-the-platform)
+- [What I validated](#what-i-validated)
+- [Engineering challenge and learning](#engineering-challenge-and-learning)
 - [Security and limitations](#security-and-limitations)
-- [Next iterations](#next-iterations)
-- [Repository map](#repository-map)
+- [Next steps](#next-steps)
+- [Repository guide](#repository-guide)
 
-## Application and project evolution
+## Project evolution
 
-| Version | Platform milestone |
+Each release builds on the previous platform milestone. The release history gives the context; this README focuses on the v1.4.1 implementation.
+
+| Release | Main platform milestone |
 |---|---|
-| [v1.0.0](https://github.com/sharadshukla/E-Commerce/releases/tag/v1.0.0) | Azure baseline with Bicep-provisioned ACR and AKS, Azure DevOps infrastructure deployment, Helm, and a public LoadBalancer. Image publishing, image-pull permissions, and Helm installation were manual. |
-| [v1.1.0](https://github.com/sharadshukla/E-Commerce/releases/tag/v1.1.0) | Automated build and publishing of ten Robot Shop images to ACR using Azure DevOps and workload identity federation. |
-| [v1.2.0](https://github.com/sharadshukla/E-Commerce/releases/tag/v1.2.0) | Added Helm CD with workload identity federation and namespace-scoped Kubernetes RBAC. ACR image pulls use the AKS kubelet managed identity. |
-| [v1.3.0](https://github.com/sharadshukla/E-Commerce/releases/tag/v1.3.0) | Added PowerShell orchestration, a temporary Linux self-hosted agent, Infrastructure → Docker CI → Helm CD master pipeline, and guarded cleanup. |
-| [v1.4.0](https://github.com/sharadshukla/E-Commerce/releases/tag/v1.4.0) | Added managed-identity Container Insights, Log Analytics, KQL investigations, restart alerting, and monitoring-resource cleanup. |
-| **v1.4.1** | Adds Azure Monitor Workspace, AKS Managed Prometheus, Azure Managed Grafana, and automated import of a four-panel workload dashboard. |
+| [v1.0.0](https://github.com/sharadshukla/E-Commerce/releases/tag/v1.0.0) | Established the Azure baseline with Bicep-provisioned ACR and AKS, Azure DevOps infrastructure deployment, Helm, and a public LoadBalancer. Image publishing, image-pull permissions, and application deployment were manual. |
+| [v1.1.0](https://github.com/sharadshukla/E-Commerce/releases/tag/v1.1.0) | Automated building and publishing of the ten Robot Shop application images to ACR using Azure DevOps and workload identity federation. |
+| [v1.2.0](https://github.com/sharadshukla/E-Commerce/releases/tag/v1.2.0) | Added Helm CD with workload identity federation and namespace-scoped Kubernetes RBAC. AKS nodes pull images through the kubelet managed identity. |
+| [v1.3.0](https://github.com/sharadshukla/E-Commerce/releases/tag/v1.3.0) | Added PowerShell lifecycle orchestration, a temporary Linux self-hosted agent, the Infrastructure → Docker CI → Helm CD master pipeline, and guarded cleanup. |
+| v1.4.0 | Added managed-identity Container Insights, Log Analytics, KQL investigations, restart alerting, and monitoring-resource cleanup. |
+| **v1.4.1** | Added Azure Monitor Workspace, AKS Managed Prometheus, Azure Managed Grafana, and a four-panel workload dashboard. |
 
-Robot Shop is an upstream sample with ten application images plus Redis and RabbitMQ. The project’s work is the Azure platform and delivery lifecycle around that application.
+## What I added in v1.4.1
 
-## v1.4.1 capabilities
+I wanted to add a metrics view to the logging and alerting foundation from v1.4.0. Logs help investigate events and restart patterns; Prometheus metrics make current workload health and resource usage visible. I kept these as separate monitoring paths so each has a clear destination and purpose.
 
-- Bicep provisions ACR, AKS, a dedicated Azure Monitor Workspace, and Azure Managed Grafana. The metrics workspace and Grafana are conditional on the Azure DevOps variable **deployMetricsWorkspace=true**.
-- The infrastructure pipeline enables AKS Managed Prometheus and associates it with the dedicated workspace. Container Insights continues to send logs and Kubernetes inventory to Log Analytics.
-- Grafana’s managed identity receives Monitoring Data Reader on the metrics workspace. A persistent Microsoft Entra security group receives Grafana Admin at the Grafana resource scope.
-- After the master pipeline completes, the local PowerShell bootstrap reports the application and Grafana endpoints, imports the checked-in dashboard JSON, verifies its UID and four-panel count, and reports elapsed time on successful completion.
-- Dashboard panels: Ready Pods, CPU Usage by Pod, Memory Usage by Pod, and Container Restarts over 15 minutes.
-- Preview-first cleanup targets temporary application and agent resources while preserving shared resource groups, Key Vault configuration, Azure DevOps setup, persistent authorization, and the default Azure Monitor workspace.
+| Capability | Why I added it | Result |
+|---|---|---|
+| Azure Monitor Workspace (AMW) and AKS Managed Prometheus | To collect and retain Kubernetes metrics without operating a Prometheus server in the cluster. | AKS sends managed Prometheus metrics to the project workspace. |
+| Azure Managed Grafana | To query and visualize the managed metrics. | Grafana uses its managed identity to read from AMW. |
+| Source-controlled Grafana dashboard | To make the workload view repeatable and keep its definition alongside the infrastructure. | The dashboard presents Ready Pods, CPU by pod, memory by pod, and container restarts over 15 minutes. |
+| Dashboard import and endpoint reporting in the local bootstrap | To make the dashboard and its access URL part of the repeatable deployment lifecycle. | After the master pipeline, the bootstrap imports and verifies the dashboard, then reports the application and Grafana endpoints. |
 
-The lifecycle is automated after Azure and Azure DevOps setup is complete. Resource groups, identities, role assignments, pipeline variables, Key Vault content, and local authentication are prerequisites; this is not a zero-setup or production deployment.
+The metrics workspace and Grafana are conditional infrastructure. The master pipeline variable `deployMetricsWorkspace` must be set to `true` for this release configuration.
 
-## Architecture
+## Architecture and workflow
+
+The local bootstrap prepares the temporary Linux agent and queues the Azure DevOps master pipeline. The pipeline then provisions the platform, publishes images, and deploys the application. After the pipeline finishes, the local bootstrap discovers the endpoints and imports the dashboard using the signed-in Azure CLI identity.
 
 ~~~mermaid
 flowchart TD
-    Operator["Operator<br/>PowerShell + Azure CLI + Azure DevOps CLI"]
-    Setup["Prerequisites<br/>Resource groups · Key Vault/PAT<br/>WIF · RBAC · pipeline variables"]
-    Bootstrap["Bootstrap Bicep<br/>Temporary Linux agent VM + managed identity"]
-    Master["Azure DevOps master pipeline<br/>Infrastructure → Docker CI → Helm CD"]
-    Runtime["Azure resources<br/>ACR + AKS + monitoring"]
-    App["Robot Shop<br/>Helm workloads · public web LoadBalancer"]
-
-    Operator --> Setup
-    Operator --> Bootstrap
-    Setup --> Bootstrap
-    Bootstrap --> Master
-    Master --> Runtime
-    Runtime --> App
+    Operator["Local operator"] --> Bootstrap["PowerShell bootstrap"]
+    Bootstrap --> Agent["Temporary Linux self-hosted agent"]
+    Agent --> Pipeline["Azure DevOps master pipeline"]
+    Pipeline --> Infra["Infrastructure: Bicep and monitoring"]
+    Infra --> Build["Docker CI: ten images to ACR"]
+    Build --> Deploy["Helm CD: Robot Shop to AKS"]
+    Deploy --> Post["Local endpoint discovery and Grafana dashboard import"]
 ~~~
 
-The bootstrap script validates the local checkout, deploys the temporary Linux agent, waits for the agent to come online, queues the master pipeline for the checked-out commit, and monitors it. The pipeline has three stages:
+The master pipeline has three responsibilities:
 
-1. **Infrastructure:** deploys ACR, AKS, Kubernetes deployment access, Log Analytics/Container Insights alerting, and—when enabled—the metrics workspace and Grafana. It enables Container Insights and Managed Prometheus.
-2. **Docker CI:** builds and pushes ten images to ACR with the pipeline Build ID as the shared tag.
-3. **Helm CD:** validates AKS access and namespace RBAC, deploys Robot Shop, and checks Deployment and StatefulSet rollouts.
+1. **Infrastructure:** deploys ACR, AKS, Kubernetes access, Log Analytics and Container Insights alerting; when enabled, it also deploys AMW and Grafana and enables Managed Prometheus.
+2. **Docker CI:** builds and pushes the ten application images to ACR with a shared pipeline Build ID tag.
+3. **Helm CD:** validates AKS access and namespace permissions, deploys Robot Shop, and checks the Kubernetes rollout.
 
-The local bootstrap then discovers the web and Grafana endpoints and imports/verifies the dashboard. Import runs under the locally signed-in identity, not as an Azure DevOps pipeline task.
-
-### Observability data flow
-
-~~~mermaid
-flowchart LR
-    subgraph AKS["AKS"]
-        Workloads["Robot Shop workloads"]
-        AMA["Azure Monitor Agent<br/>Container Insights"]
-        Workloads --> AMA
-    end
-    Workloads --> Prom["AKS Managed Prometheus"]
-    Prom --> AMW["Azure Monitor Workspace"]
-    AMW --> Grafana["Azure Managed Grafana<br/>four-panel dashboard"]
-    AMA --> LAW["Log Analytics Workspace"]
-    LAW --> KQL["KQL investigations<br/>restart alert"]
-~~~
-
-The v1.4.0 logging path and v1.4.1 metrics path are separate: Container Insights sends logs and pod inventory to Log Analytics; Managed Prometheus sends metrics to the Azure Monitor Workspace queried by Grafana.
-
-## Identity and access
+### Metrics and logging paths
 
 ~~~mermaid
 flowchart TD
-    Human["Human operator<br/>Microsoft Entra sign-in"]
-    Local["Local PowerShell bootstrap<br/>queues pipeline · imports dashboard"]
-    Pipeline["Azure DevOps master pipeline"]
-    WIF["WIF service connections<br/>OIDC to Microsoft Entra ID"]
-    Azure["Azure RBAC<br/>ARM · ACR · AKS access"]
-    K8s["Kubernetes RBAC<br/>namespace-scoped Helm permissions"]
-    Runtime["AKS runtime identities<br/>control plane · kubelet · Grafana"]
-
-    Human --> Local
-    Local --> Pipeline
-    Pipeline --> WIF
-    WIF --> Azure
-    WIF --> K8s
-    Azure --> Runtime
+    Workloads["Robot Shop on AKS"] --> Metrics["Managed Prometheus"]
+    Metrics --> AMW["Azure Monitor Workspace"]
+    AMW --> Grafana["Azure Managed Grafana"]
+    Workloads --> Agent["Azure Monitor Agent"]
+    Agent --> Logs["Log Analytics Workspace"]
+    Logs --> KQL["KQL investigations and restart alert"]
 ~~~
 
-| Identity/control | Responsibility |
+The two paths complement one another: Managed Prometheus sends metrics to AMW for Grafana queries, while Container Insights sends logs and Kubernetes inventory to Log Analytics.
+
+## Identity and access decisions
+
+I separated human, pipeline, and workload permissions so each identity receives access for its own task.
+
+| Identity | Purpose and access |
 |---|---|
-| Human operator | Authenticates locally to Azure and Azure DevOps; the signed-in Entra user imports the dashboard and must have Grafana access. |
-| Azure DevOps WIF connections | Authenticate pipeline jobs without client secrets in YAML. One handles infrastructure/image publishing; the AKS bootstrap connection prepares namespace-scoped Kubernetes RBAC. |
-| Temporary Linux VM system-assigned identity | Reads only the agent-registration PAT secret from Key Vault during bootstrap. Its access assignment and VM are temporary. |
-| AKS control-plane identity | Manages supporting Azure resources for AKS. |
-| AKS kubelet identity | Pulls application images from ACR using AcrPull. |
-| Grafana system-assigned identity | Reads metrics from the dedicated workspace using Monitoring Data Reader. |
-| Grafana Admin Entra group | Persistent group sg-ecommerce-grafana-admins receives Grafana Admin on the project Grafana resource. |
-| Kubernetes RoleBinding | Limits Helm deployment to the robot-shop namespace. ReplicaSet permissions are read-only: get, list, and watch. |
+| My human Entra identity | I sign in locally to Azure and Azure DevOps. I use this identity to import the dashboard, so it needs Grafana access. |
+| Azure DevOps workload identity federation (WIF) connections | Authenticate pipeline jobs to Azure without storing a client secret in pipeline YAML. Azure RBAC and Kubernetes RBAC then authorize specific operations. |
+| Temporary Linux VM system-assigned identity | Reads the agent-registration PAT from Key Vault during bootstrap. The VM and its access assignment are temporary. |
+| AKS control-plane identity | Performs Azure-side cluster operations such as managing supporting resources. |
+| AKS kubelet managed identity | Pulls the application images from ACR using `AcrPull`. |
+| Grafana system-assigned identity | Reads metrics from the project AMW through `Monitoring Data Reader`. |
+| Persistent Grafana administrator Entra group | Receives Grafana Admin at the Grafana resource scope. |
+| Helm CD service principal | Uses a namespace-scoped Kubernetes RoleBinding to manage Robot Shop resources. ReplicaSet permissions are read-only (`get`, `list`, `watch`). |
 
-Azure RBAC controls Azure resource operations; Kubernetes RBAC controls Kubernetes API operations. Service-connection grants and conditional role-assignment delegation are configured outside this repository and must use the intended scopes. Bicep creates project role assignments but does not create the persistent Entra group or prerequisite delegation.
+Azure RBAC governs Azure resources; Kubernetes RBAC governs Kubernetes API operations. I configure WIF service connections, persistent Entra groups, and the required scoped role grants as prerequisites outside the Bicep deployment. Robot Shop pods do not use Azure Workload Identity in v1.4.1.
 
-The existing identity-flow image is [docs/images/azure-identity-flow-v1.3.0.png](docs/images/azure-identity-flow-v1.3.0.png). Pod-level Azure Workload Identity is not configured.
+## Deployment prerequisites
 
-## Prerequisites and manual setup
+The bootstrap automates the deployment after I configure the Azure and Azure DevOps prerequisites. It is not a zero-setup deployment.
 
-1. **Azure:** select the intended subscription and create resource groups e-commerce-app, ecommerce-bootstrap-rg, and ecommerce-security-rg. Routine cleanup preserves these groups.
-2. **Key Vault:** configure Azure RBAC in ecommerce-security-rg and store the Azure DevOps agent-registration PAT as azdo-agent-registration-pat. The temporary VM identity retrieves it; it is not stored in the repository. Deployment selects the first vault in the group while cleanup expects a specific name; use one intended vault there or align the scripts before adding another.
-3. **Persistent identity/RBAC:** create the AKS administrator group and sg-ecommerce-grafana-admins. Configure the WIF service connections and scoped role grants, including the conditional delegation required for Bicep role assignments. Add the local operator to the Grafana Admin group and allow role propagation.
-4. **Azure DevOps:** configure the organization/project, ecommerce-linux-pool, ecommerce-master-deployment, and service connections sc-az-ecommerce-wif and sc-az-ecommerce-aks-bootstrap-wif. The Helm RoleBinding subject must match the service principal used by the Helm connection.
-5. **Pipeline variables:** define the following master pipeline variables before running the bootstrap:
+- An Azure subscription with permissions to provision the project resources and create the required scoped role assignments.
+- The resource groups `e-commerce-app`, `ecommerce-bootstrap-rg`, and `ecommerce-security-rg`.
+- Azure RBAC-enabled Key Vault in `ecommerce-security-rg` with the agent-registration PAT stored as `azdo-agent-registration-pat`. The PAT is not committed to the repository.
+- Azure DevOps organization/project, agent pool, master pipeline, and WIF service connections configured as expected by the scripts and YAML.
+- Persistent AKS administrator and Grafana administrator Entra groups; the local user must belong to the Grafana Admin group before dashboard import.
+- These master-pipeline variables:
 
-   | Variable | Type | Purpose |
-   |---|---|---|
-   | aksAdminGroupObjectId | Regular | Entra group object ID for AKS administration. |
-   | monitoringAlertEmail | Secret | Recipient for the Container Insights restart alert. |
-   | deployMetricsWorkspace | Regular | Set to true to provision v1.4.1 workspace and Grafana. |
-   | grafanaAdminGroupObjectId | Regular | Object ID of sg-ecommerce-grafana-admins. |
+  | Variable | Purpose |
+  |---|---|
+  | `aksAdminGroupObjectId` | Object ID of the AKS administrator group. |
+  | `monitoringAlertEmail` | Recipient for the Container Insights restart alert (secret variable). |
+  | `deployMetricsWorkspace` | Set to `true` to deploy the v1.4.1 metrics workspace and Grafana. |
+  | `grafanaAdminGroupObjectId` | Object ID of the persistent Grafana administrator group. |
 
-6. **Local workstation:** install Git, PowerShell, Azure CLI with Bicep, Azure DevOps CLI extension, kubectl, and kubelogin. The bootstrap requires the SSH public key at $HOME/.ssh/ecommerce-agent.pub. Authenticate to Azure and Azure DevOps; if using Azure DevOps CLI PAT login, enter the PAT interactively. Never put it in a command or repository.
+- A local workstation with Git, PowerShell, Azure CLI and Bicep, Azure DevOps CLI extension, `kubectl`, and `kubelogin`. The bootstrap expects the SSH public key at `$HOME/.ssh/ecommerce-agent.pub`.
 
-Resource names and locations are configured in the scripts and pipelines. Keep those values aligned if changing them.
+The temporary VM retrieves the agent PAT from Key Vault at runtime. Never put the PAT in a command, YAML file, or repository. The deployment script selects the first Key Vault in the security resource group, while cleanup expects the configured project vault name; keep to the documented single-vault setup unless both scripts are updated together.
 
-## Deploy
+## Run the platform
 
-After the release changes are merged into main, use a clean and up-to-date main checkout. The script verifies the checkout and queues the master pipeline for its commit.
+Use a clean `main` checkout after the release has been merged. Sign in to Azure and configure Azure DevOps CLI authentication for the project before starting the bootstrap.
 
 ~~~powershell
 git switch main
@@ -159,104 +135,77 @@ az account set --subscription '<subscription-id>'
 .\infra\bootstrap\infra-deploy.ps1
 ~~~
 
-The script waits for the Linux agent and master pipeline. On successful completion it prints the Robot Shop URL, Grafana endpoint, dashboard import verification, and elapsed deployment time. The standalone Helm CD pipeline requires an explicit image tag; the master pipeline supplies the common Build ID.
+The script provisions the temporary agent, queues and monitors the master pipeline, then prints the application and Grafana endpoints. It imports the dashboard after the pipeline completes. A standalone Helm CD run requires an explicit image tag; the master pipeline supplies the common Build ID.
 
-## Application and Grafana access
+### Clean up temporary resources
 
-Robot Shop is exposed by a public LoadBalancer over HTTP on port 8080. Open the URL printed by the bootstrap script. To look up the endpoint manually:
-
-~~~powershell
-az aks get-credentials --resource-group e-commerce-app --name ecommerce-aks
-kubelogin convert-kubeconfig -l azurecli
-kubectl get service web --namespace robot-shop
-~~~
-
-The bootstrap also prints the Azure Managed Grafana endpoint. It requires authorized Entra sign-in and a Grafana role; the URL is an endpoint, not a credential. Dashboard import uses the local Azure CLI identity. The checked-in dashboard is [docs/grafana/ecommerce-aks-workload-dashboard.json](docs/grafana/ecommerce-aks-workload-dashboard.json). If you need to look it up later, run:
-
-~~~powershell
-$grafanaUrl = az grafana show --resource-group e-commerce-app --name grafana-ecommerce-aks --query properties.endpoint -o tsv
-$grafanaUrl
-Start-Process $grafanaUrl
-~~~
-
-## Cleanup
-
-Run cleanup locally, not on the temporary agent VM. Start with the preview and inspect the targets:
+Run cleanup locally. First inspect the preview:
 
 ~~~powershell
 $subscriptionId = az account show --query id -o tsv
 .\infra\bootstrap\infra-cleanup.ps1 -SubscriptionId $subscriptionId
 ~~~
 
-To execute cleanup, pass -Execute and type the confirmation phrase:
+If the preview is correct, execute the guarded cleanup and enter the confirmation phrase when prompted:
 
 ~~~powershell
 .\infra\bootstrap\infra-cleanup.ps1 -SubscriptionId $subscriptionId -Execute
 ~~~
 
-The script checks the subscription and resource inventory, blocks unexpected resources and active agent jobs, removes targeted project resources, and prints a per-resource verification report. It preserves the resource groups, shared Key Vault and secret, Azure DevOps pool/pipelines/service connections, persistent role grants, and default/shared Azure Monitor workspace. On successful completion it also prints cleanup elapsed time; an exception can skip that final timing line. It is scoped cleanup, not a subscription-wide purge. If AKS deletion fails or enters a failed state, inspect Azure operation status and remaining resources before retrying; do not routinely delete AKS-managed disks or load balancers manually.
+The cleanup removes project resources such as AKS, ACR, project monitoring components, and the temporary agent VM and networking. It preserves the resource groups, shared Key Vault and secret, Azure DevOps configuration, persistent authorization, and default/shared Azure Monitor Workspace. It is scoped to known project resources, not a subscription-wide deletion.
 
-## Verification and engineering learnings
+## What I validated
 
-### v1.4.1 evidence
+I ran the Infrastructure → Docker CI → Helm CD workflow end to end. The pipeline completed successfully, the ten application images were published to ACR, and the Robot Shop release ran on AKS. I also verified the application endpoint, imported the dashboard into a freshly provisioned Grafana instance, and confirmed that all four panels displayed live metrics. The Ready Pods panel showed 12 ready pods. I then ran the cleanup workflow and confirmed that it removed 26 discovered project targets while preserving shared resources.
 
-The supplied screenshots show a successful Azure DevOps master pipeline run, the application and Grafana endpoints, and a Grafana dashboard with four populated panels, including 12 Ready Pods and live CPU/memory series.
+The following figures show the deployed application, deployment endpoints, and live metrics view. Together they show what I deployed and the observability outcome I added in v1.4.1.
 
-![Azure DevOps master pipeline jobs succeeded](docs/images/azure-devops-master-pipeline-v1.4.1.webp)
+**Figure 1 — Robot Shop storefront.** I include the sample application to show the workload behind the platform; the v1.4.1 deployment and monitoring outcomes are shown in Figures 2 and 3.
+
+![Robot Shop storefront](docs/images/robot-shop-application.png)
+
+**Figure 2 — Application and Grafana endpoints.** The successful bootstrap reports both URLs after deployment. These endpoints are temporary and are not credentials.
 
 ![Application and Azure Managed Grafana endpoints](docs/images/deployment-endpoints-v1.4.1.png)
 
-![Grafana dashboard with live AKS workload metrics](docs/images/grafana-workload-dashboard-v1.4.1.webp)
+**Figure 3 — AKS workload metrics in Azure Managed Grafana.** The dashboard shows Ready Pods, CPU, memory, and container restarts; all four panels returned live data during validation.
 
-Earlier v1.3.0 evidence remains available for the agent and application foundation:
+![Grafana dashboard showing live AKS workload metrics](docs/images/grafana-workload-dashboard-v1.4.1.webp)
 
-![Azure DevOps Linux self-hosted agent Online](docs/images/linux-agent-online-v1.3.0.png)
+## Engineering challenge and learning
 
-![Robot Shop application running](docs/images/robot-shop-running-v1.3.0.png)
+The most time-consuming v1.4.1 issue was making the Grafana dashboard import repeatable. My first approach resolved the Prometheus data-source UID dynamically, rewrote the dashboard JSON in memory, and imported a temporary file. The CLI argument handling and JSON encoding introduced extra failure modes. In one case, Grafana created the dashboard but its panels could not resolve the configured data source, so the dashboard appeared while showing errors or no metrics.
 
-![Helm release and AKS workloads](docs/images/helm-release-status-v1.3.0.png)
+I simplified the flow: the bootstrap imports the original source-controlled dashboard JSON from its resolved absolute path with `az grafana dashboard import --overwrite true`. It then checks the imported dashboard UID and panel count. I tested the import against the live service and again during a fresh end-to-end deployment; the four panels showed live Prometheus metrics.
 
-![Redis persistent volume claim Bound](docs/images/redis-pvc-bound-v1.3.0.png)
-
-The pipeline screenshot is from commit 1eebaaa7. The later branch-tip change simplified the local dashboard importer and updated ignore rules; the pipeline YAML was unchanged. The operator confirmed a fresh end-to-end run with the final import implementation. The dashboard imported into the newly provisioned Grafana instance, all four panels displayed live metrics, and the deployment completion and elapsed-time output were checked. The later branch-tip changes did not modify pipeline YAML.
-
-The operator also confirmed the latest cleanup retest, including the Azure Monitor Workspace deletion with --yes. A cleanup run removed 26 discovered targets while preserving shared resources.
-
-### Engineering learnings
-
-- Azure RBAC and Kubernetes RBAC authorize different operations and scopes.
-- Grant AcrPull to the AKS kubelet identity, which pulls images, rather than the control-plane identity.
-- Keep Container Insights logs and Managed Prometheus metrics as separate paths with their own workspaces.
-- The initial dashboard import transformed JSON, substituted a data-source UID, and created a temporary file. CLI argument handling and encoding issues followed, and panels could exist while showing data-source errors. The validated approach imports the original UTF-8 JSON by its resolved absolute path with --overwrite true, then checks the imported UID and panel count. The source file remains unchanged.
-- Test a deployment component independently against the real service, then verify it in the complete deployment path.
+My main learning was to keep deployment artifacts unchanged where possible and validate the outcome, not just the resource creation. A dashboard that exists is not necessarily a working dashboard. I also kept Azure RBAC and Kubernetes RBAC distinct, and assigned `AcrPull` to the AKS kubelet identity—the identity that actually pulls the images.
 
 ## Security and limitations
 
-- Robot Shop is an upstream demonstration application, not production-ready.
-- The web LoadBalancer is public HTTP on port 8080; TLS, ingress, and custom domain are not configured.
-- Application pods do not use Azure Workload Identity; application secrets are not integrated with Key Vault.
-- Restrict access to the Helm pipeline connection, which can manage workloads in its namespace.
-- Do not commit PATs, secrets, kubeconfigs, or local infrastructure backup JSON files.
-- The dashboard uses a fixed Prometheus data-source UID. The fresh-deployment import and panel checks passed; verify this UID again if the Grafana or Prometheus data-source configuration changes.
-- Review Azure costs while resources are running and clean up when finished.
+- Robot Shop is an upstream demonstration application, not a production-ready commerce system.
+- The storefront uses a public HTTP LoadBalancer on port 8080. TLS, ingress, and a custom domain are not configured.
+- The pipeline avoids a client secret for Azure authentication through WIF, but Azure DevOps setup, PAT storage, Entra group membership, and scoped role grants remain manual prerequisites.
+- Application pods do not use Azure Workload Identity, and application secrets are not integrated with Key Vault.
+- Dashboard import is a local post-pipeline step and requires the signed-in Azure CLI user to have Grafana Admin access.
+- Review Azure costs while resources are running and use the preview-first cleanup before deleting them.
 
-## Next iterations
+## Next steps
 
-1. Move orchestration off the local Windows workstation to Microsoft-hosted agents or an Azure Linux host. Consider an on-demand agent VM lifecycle, potentially orchestrated with Azure Functions.
-2. Extend AKS observability and alert coverage based on verified operational needs.
-3. Evaluate Key Vault integration for application secrets where the sample supports it.
-4. Explore AI-assisted Kubernetes troubleshooting using verified logs and metrics, with controlled, auditable actions.
+I plan to continue from v1.4.1 by:
 
-## Repository map
+1. Moving orchestration from the local Windows workstation to Microsoft-hosted agents or an Azure Linux host; an on-demand agent VM lifecycle, potentially orchestrated with Azure Functions, is a longer-term direction.
+2. Extending AKS observability and alerting based on operational needs.
+3. Evaluating Key Vault integration for application secrets where the sample application supports it.
+4. Exploring AI-assisted Kubernetes troubleshooting using verified logs and metrics, with controlled and auditable actions.
 
-- infra/main.bicep and infra/modules/ — ACR, AKS, Log Analytics, alerts, Azure Monitor Workspace, and Managed Grafana.
-- infra/bootstrap/ — temporary agent VM Bicep, cloud-init, deployment orchestration, and cleanup.
-- ansible/playbook.yml — Linux agent and toolchain setup.
-- azure-pipelines-master.yml and pipelines/ — Infrastructure → Docker CI → Helm CD workflow and templates.
-- AKS/rbac/ and AKS/helm/ — namespace permissions and the Robot Shop Helm chart.
-- docs/grafana/ecommerce-aks-workload-dashboard.json — source dashboard definition.
-- docs/observability-v1.4.1-notes.md — v1.4.1 metrics/Grafana implementation and verification.
-- docs/observability-v1.4.0-notes.md — prior logging, KQL, and alerting milestone.
-- docs/images/ — deployment and observability evidence.
+## Repository guide
+
+- `infra/main.bicep` and `infra/modules/` — AKS, ACR, Log Analytics, alerts, Azure Monitor Workspace, and Azure Managed Grafana.
+- `infra/bootstrap/` — temporary agent infrastructure, deployment orchestration, and guarded cleanup.
+- `ansible/` — Linux agent setup and toolchain configuration.
+- `azure-pipelines-master.yml` and `pipelines/` — Infrastructure → Docker CI → Helm CD orchestration.
+- `AKS/rbac/` and `AKS/helm/` — Kubernetes permissions and the Robot Shop Helm chart.
+- `docs/grafana/ecommerce-aks-workload-dashboard.json` — source-controlled dashboard definition.
+- [`docs/observability-notes.md`](docs/observability-notes.md) — v1.4.1 metrics architecture, implementation decisions, validation, and operating notes.
 
 The upstream application is distributed under the included [LICENSE](LICENSE). Optional Fluentd and load-generation materials are separate from the verified AKS deployment path.
