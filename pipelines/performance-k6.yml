@@ -1,0 +1,141 @@
+# E-Commerce v1.4.2 - Performance Testing Pipeline
+# Standalone execution against an existing AKS deployment
+
+trigger: none
+pr: none
+
+pool:
+  name: ecommerce-linux-pool
+
+variables:
+  resourceGroup: 'e-commerce-app'
+  aksCluster: 'ecommerce-aks'
+  namespace: 'robot-shop'
+  k6Image: 'grafana/k6:latest'
+  k6ResultsReady: 'false'
+
+jobs:
+  - job: PerformanceTesting
+    displayName: 'E-Commerce Performance Testing'
+    timeoutInMinutes: 15
+
+    steps:
+      - checkout: self
+
+      # Step 1 - Discover the running application endpoint.
+      - task: AzureCLI@2
+        displayName: 'Discover Robot Shop application endpoint'
+        inputs:
+          azureSubscription: 'sc-az-ecommerce-wif'
+          scriptType: 'pscore'
+          scriptLocation: 'inlineScript'
+          inlineScript: |
+            $ErrorActionPreference = 'Stop'
+
+            $kubeconfig = Join-Path "$(Agent.TempDirectory)" `
+                "k6-kubeconfig-$([guid]::NewGuid().ToString('N'))"
+
+            try {
+                az aks get-credentials `
+                    --resource-group "$(resourceGroup)" `
+                    --name "$(aksCluster)" `
+                    --file $kubeconfig `
+                    --overwrite-existing
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to obtain AKS credentials."
+                }
+
+                kubelogin convert-kubeconfig `
+                    -l azurecli `
+                    --kubeconfig $kubeconfig
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Kubeconfig conversion failed."
+                }
+
+                $serviceJson = kubectl `
+                    --kubeconfig $kubeconfig `
+                    --namespace "$(namespace)" `
+                    get service web -o json
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to retrieve Robot Shop web service."
+                }
+
+                $service = ($serviceJson -join "`n") | ConvertFrom-Json
+
+                if ($service.spec.type -ne 'LoadBalancer') {
+                    throw "Robot Shop web service is not a LoadBalancer."
+                }
+
+                $ingress = $service.status.loadBalancer.ingress |
+                    Select-Object -First 1
+
+                $endpoint = if ($ingress.ip) {
+                    $ingress.ip
+                } else {
+                    $ingress.hostname
+                }
+
+                $port = $service.spec.ports |
+                    Select-Object -First 1 -ExpandProperty port
+
+                if ([string]::IsNullOrWhiteSpace($endpoint) -or -not $port) {
+                    throw "Robot Shop application endpoint is unavailable."
+                }
+
+                $baseUrl = [System.UriBuilder]::new(
+                    'http', $endpoint, [int]$port
+                ).Uri.AbsoluteUri
+
+                Write-Host "Robot Shop endpoint: $baseUrl"
+                Write-Host "##vso[task.setvariable variable=applicationUrl]$baseUrl"
+            }
+            finally {
+                Remove-Item -LiteralPath $kubeconfig `
+                    -Force -ErrorAction SilentlyContinue
+            }
+
+      # Step 2 - Execute containerized k6 smoke test.
+      - bash: |
+          set -euo pipefail
+
+          echo "Verifying Docker availability..."
+          docker version
+
+          echo "Retrieving k6 Docker image..."
+          docker pull "$K6_IMAGE"
+
+          echo "Verifying k6 version..."
+          docker run --rm "$K6_IMAGE" version
+
+          mkdir -p "$RESULTS_DIR"
+          touch "$RESULTS_DIR/smoke-test.log"
+
+          echo "##vso[task.setvariable variable=k6ResultsReady]true"
+
+          echo "Executing k6 smoke test against $BASE_URL"
+
+          docker run --rm \
+              -e BASE_URL="$BASE_URL" \
+              -v "$TEST_DIR:/tests:ro" \
+              "$K6_IMAGE" \
+              run --quiet /tests/smoke-test.js \
+              2>&1 | tee "$RESULTS_DIR/smoke-test.log"
+
+        displayName: 'Execute k6 smoke test'
+        env:
+          BASE_URL: $(applicationUrl)
+          K6_IMAGE: $(k6Image)
+          TEST_DIR: $(Build.SourcesDirectory)/tests/performance
+          RESULTS_DIR: $(Build.ArtifactStagingDirectory)/k6-results
+
+      # Step 3 - Preserve results even when thresholds fail.
+      - task: PublishPipelineArtifact@1
+        displayName: 'Publish k6 test results'
+        condition: and(succeededOrFailed(), eq(variables['k6ResultsReady'], 'true'))
+        inputs:
+          targetPath: '$(Build.ArtifactStagingDirectory)/k6-results'
+          artifact: 'k6-performance-results'
+          publishLocation: 'pipeline'
