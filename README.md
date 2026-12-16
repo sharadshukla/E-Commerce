@@ -261,4 +261,4 @@ Potential next steps include:
 - `docs/grafana/ecommerce-aks-workload-dashboard.json` — source-controlled dashboard definition.
 - [`docs/observability-notes.md`](docs/observability-notes.md) — v1.4.1 metrics architecture, implementation decisions, validation, and operating notes.
 
-The upstream application is distributed under the included [LICENSE](LICENSE). Optional Fluentd and load-generation materials are separate from the verified AKS deployment path.
+The upstream application is distributed under the included [LICENSE](LICENSE). Optional legacy load-generation materials are separate from the verified AKS deployment path.
