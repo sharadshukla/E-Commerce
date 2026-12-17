@@ -1,5 +1,5 @@
 # E-Commerce v1.4.2 - Performance Testing Pipeline
-# Standalone execution against an existing AKS deployment
+# Automatic post-deployment or standalone execution against existing AKS
 
 trigger: none
 pr: none
@@ -111,31 +111,65 @@ jobs:
           docker run --rm "$K6_IMAGE" version
 
           mkdir -p "$RESULTS_DIR"
-          touch "$RESULTS_DIR/smoke-test.log"
-
-          echo "##vso[task.setvariable variable=k6ResultsReady]true"
+          rm -f "$RESULTS_DIR/smoke-test-results.txt" "$RESULTS_DIR/smoke-test-results.json"
 
           echo "Executing k6 smoke test against $BASE_URL"
-
+          k6_exit=0
           docker run --rm \
+              --user "$(id -u):$(id -g)" \
+              -e HOME=/tmp \
               -e BASE_URL="$BASE_URL" \
+              -e RESULTS_DIR=/results \
               -v "$TEST_DIR:/tests:ro" \
+              -v "$RESULTS_DIR:/results" \
               "$K6_IMAGE" \
-              run --quiet /tests/smoke-test.js \
-              2>&1 | tee "$RESULTS_DIR/smoke-test.log"
+              run --quiet /tests/smoke-test.js || k6_exit=$?
+
+          text_report="$RESULTS_DIR/smoke-test-results.txt"
+          json_report="$RESULTS_DIR/smoke-test-results.json"
+
+          # Preserve available reports even on a failed test.
+          if [[ -s "$text_report" || -s "$json_report" ]]; then
+              echo "##vso[task.setvariable variable=k6ResultsReady]true"
+          fi
+
+          if (( k6_exit != 0 )); then
+              outcome="NOT PASSED (k6 exit code: $k6_exit)"
+          elif [[ ! -s "$text_report" || ! -s "$json_report" ]]; then
+              outcome="ERROR (one or more result reports are missing)"
+          else
+              outcome="PASSED - all configured smoke test thresholds satisfied"
+          fi
+
+          if [[ -s "$text_report" ]]; then
+              printf '\nSmoke test outcome: %s\n' "$outcome" >> "$text_report"
+          fi
+
+          echo "Smoke test outcome: $outcome"
+          if (( k6_exit != 0 )); then
+              exit "$k6_exit"
+          fi
+          if [[ ! -s "$text_report" || ! -s "$json_report" ]]; then
+              exit 1
+          fi
 
         displayName: 'Execute k6 smoke test'
         env:
           BASE_URL: $(applicationUrl)
           K6_IMAGE: $(k6Image)
           TEST_DIR: $(Build.SourcesDirectory)/tests/performance
-          RESULTS_DIR: $(Build.ArtifactStagingDirectory)/k6-results
+          RESULTS_DIR: $(Build.ArtifactStagingDirectory)/k6-results/$(System.JobAttempt)
 
       # Step 3 - Preserve results even when thresholds fail.
       - task: PublishPipelineArtifact@1
         displayName: 'Publish k6 test results'
         condition: and(succeededOrFailed(), eq(variables['k6ResultsReady'], 'true'))
         inputs:
-          targetPath: '$(Build.ArtifactStagingDirectory)/k6-results'
+          targetPath: '$(Build.ArtifactStagingDirectory)/k6-results/$(System.JobAttempt)'
           artifact: 'k6-performance-results'
           publishLocation: 'pipeline'
+
+      - bash: |
+          echo "Smoke tests passed. Results published in artifact: k6-performance-results"
+        displayName: 'Confirm smoke test completion'
+        condition: and(succeeded(), eq(variables['k6ResultsReady'], 'true'))
