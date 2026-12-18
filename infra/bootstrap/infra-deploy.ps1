@@ -3,12 +3,31 @@
 [CmdletBinding()]
 param(
     [ValidateSet('none', 'all', 'smoke', 'load', 'stress', 'spike')]
-    [string]$PerformanceTests = 'none',
+    [string[]]$PerformanceTests = @('none'),
 
     [string]$PerformancePipelineName = 'ecommerce-performance-testing'
 )
 
 $ErrorActionPreference = "Stop"
+
+# Validate and normalize the selection before provisioning any Azure resources.
+$testTypes = @('smoke', 'load', 'stress', 'spike')
+$selection = @($PerformanceTests | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique)
+
+if ($selection.Count -eq 0 -or
+    ($selection.Count -gt 1 -and ($selection -contains 'none' -or $selection -contains 'all'))) {
+    throw "Use 'none' or 'all' alone, or select one or more individual performance tests."
+}
+
+$requestedTests = @(
+    if ($selection -contains 'all') {
+        $testTypes
+    }
+    elseif ($selection -notcontains 'none') {
+        $testTypes | Where-Object { $selection -contains $_ }
+    }
+)
+
 $executionTimer = [System.Diagnostics.Stopwatch]::StartNew()
 
 # Deployment configuration
@@ -659,24 +678,14 @@ Write-Host "Grafana dashboard imported successfully: 4 panels verified (UID: $($
 
 # Mode A - Optional performance validation after deployment and Grafana import.
 # Mode B remains available directly in Azure DevOps against existing infrastructure.
-$testTypes = @('smoke', 'load', 'stress', 'spike')
-$selection = $PerformanceTests.ToLowerInvariant()
-$requestedTests = @(
-    switch ($selection) {
-        'none' { }
-        'all'  { $testTypes }
-        default { $selection }
-    }
-)
-
 $performanceError = $null
+$performanceRunId = $null
+$performanceRunUrl = $null
 $testResults = @(
     foreach ($testType in $testTypes) {
         [pscustomobject]@{
             TestType = $testType
             Status   = if ($requestedTests -contains $testType) { 'NOT RUN' } else { 'NOT REQUESTED' }
-            RunId    = $null
-            RunUrl   = $null
         }
     }
 )
@@ -687,41 +696,100 @@ if ($requestedTests.Count -eq 0) {
 else {
     Write-Host "`nSelected performance tests: $($requestedTests -join ', ')"
 
-    # Run each selected profile sequentially. Stop on the first unsuccessful run.
-    foreach ($testType in $requestedTests) {
-        $testResult = $testResults | Where-Object { $_.TestType -eq $testType }
-
-        try {
-            $testResult.Status = 'NOT VERIFIED'
-            Write-Host "`nStarting E-Commerce performance testing (k6 $testType test)..."
-
-            $testResult.RunId = Invoke-EcommercePipeline `
-                -PipelineName $PerformancePipelineName `
-                -Branch $branch `
-                -CommitSha $bootstrapCommitSha `
-                -PipelineParameters "testType=$testType"
-
-            $testResult.RunUrl = "$azdoOrgUrl/e-commerce-app/_build/results?buildId=$($testResult.RunId)"
-            Write-Host "Performance pipeline: $($testResult.RunUrl)" -ForegroundColor Cyan
-
-            $performanceRun = Wait-EcommercePipeline `
-                -PipelineName $PerformancePipelineName `
-                -RunId $testResult.RunId `
-                -TimeoutMinutes 30
-
-            if ($performanceRun.result -ne 'succeeded') {
-                $testResult.Status = "NOT PASSED (pipeline result: $($performanceRun.result))"
-                throw "k6 $testType test pipeline run $($testResult.RunId) completed with result: $($performanceRun.result)."
-            }
-
-            # The pipeline succeeds only when the test passes and both reports
-            # are present and published by the existing artifact task.
-            $testResult.Status = 'PASSED'
+    # Explicitly pass all four flags to the single multi-job pipeline run.
+    $parameterNames = @{
+        smoke  = 'runSmoke'
+        load   = 'runLoad'
+        stress = 'runStress'
+        spike  = 'runSpike'
+    }
+    $pipelineParameters = @(
+        foreach ($testType in $testTypes) {
+            $enabled = ($requestedTests -contains $testType).ToString().ToLowerInvariant()
+            "$($parameterNames[$testType])=$enabled"
         }
-        catch {
-            $performanceError = $_
-            Write-Warning "Infrastructure remains deployed. Performance testing stopped: $($_.Exception.Message)"
-            break
+    )
+
+    try {
+        foreach ($testResult in $testResults) {
+            if ($requestedTests -contains $testResult.TestType) {
+                $testResult.Status = 'NOT VERIFIED'
+            }
+        }
+
+        $performanceRunId = Invoke-EcommercePipeline `
+            -PipelineName $PerformancePipelineName `
+            -Branch $branch `
+            -CommitSha $bootstrapCommitSha `
+            -PipelineParameters $pipelineParameters
+
+        $performanceRunUrl = "$azdoOrgUrl/e-commerce-app/_build/results?buildId=$performanceRunId"
+        Write-Host "Performance pipeline: $performanceRunUrl" -ForegroundColor Cyan
+
+        # All four jobs can run in one pipeline; allow for sequential job timeouts.
+        $performanceRun = Wait-EcommercePipeline `
+            -PipelineName $PerformancePipelineName `
+            -RunId $performanceRunId `
+            -TimeoutMinutes 90
+
+        if ($performanceRun.result -ne 'succeeded') {
+            throw "Performance pipeline run $performanceRunId completed with result: $($performanceRun.result)."
+        }
+
+        # Each selected job validates both reports and publishes its own artifact.
+        # Selected jobs are chained and cannot run after an unsuccessful dependency.
+        foreach ($testResult in $testResults) {
+            if ($requestedTests -contains $testResult.TestType) {
+                $testResult.Status = 'PASSED'
+            }
+        }
+    }
+    catch {
+        $performanceError = $_
+        Write-Warning "Infrastructure remains deployed. Performance testing did not complete successfully: $($_.Exception.Message)"
+
+        # Best-effort per-job diagnostics for unsuccessful/unknown pipeline runs.
+        # Do not guess outcomes from published artifacts: failed tests can publish reports.
+        if ($performanceRunId) {
+            try {
+                $timelineJson = & az devops invoke `
+                    --organization $azdoOrgUrl `
+                    --area build --resource timeline `
+                    --route-parameters "project=e-commerce-app" "buildId=$performanceRunId" `
+                    --http-method GET --api-version 7.1 -o json
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw 'Unable to retrieve the job timeline.'
+                }
+
+                $timeline = ($timelineJson -join "`n") | ConvertFrom-Json
+                foreach ($testResult in $testResults) {
+                    if ($requestedTests -notcontains $testResult.TestType) { continue }
+
+                    $jobName = "$($testResult.TestType.Substring(0,1).ToUpperInvariant())$($testResult.TestType.Substring(1))Test"
+                    $displayName = "k6 $($testResult.TestType) test"
+                    $job = $timeline.records |
+                        Where-Object {
+                            $_.type -eq 'Job' -and
+                            ($_.name -eq $displayName -or $_.name -eq $jobName -or $_.identifier -eq $jobName)
+                        } |
+                        Sort-Object attempt -Descending |
+                        Select-Object -First 1
+
+                    if ($job -and $job.state -eq 'completed') {
+                        $testResult.Status = switch ($job.result) {
+                            'succeeded' { 'PASSED' }
+                            'skipped'   { 'NOT RUN (dependency skipped or failed)' }
+                            'failed'    { 'NOT PASSED (job failed)' }
+                            'canceled'  { 'NOT PASSED (job canceled)' }
+                            default     { "NOT VERIFIED (job result: $($job.result))" }
+                        }
+                    }
+                }
+            }
+            catch {
+                Write-Warning "Individual job outcomes could not be retrieved. Inspect the pipeline run directly: $performanceRunUrl"
+            }
         }
     }
 }
@@ -734,22 +802,28 @@ Write-Host " E-Commerce v1.4.2 - Workflow Summary"
 Write-Host "==============================================="
 Write-Host 'Infrastructure and application : PASSED' -ForegroundColor Green
 Write-Host 'Grafana dashboard import       : VERIFIED (UID and four panels)' -ForegroundColor Green
-Write-Host "Performance test selection     : $selection"
+Write-Host "Performance test selection     : $($selection -join ', ')"
+
+if ($performanceRunUrl) {
+    Write-Host "Performance pipeline run       : $performanceRunUrl" -ForegroundColor Cyan
+}
 
 foreach ($testResult in $testResults) {
-    $performanceColor = switch ($testResult.Status) {
-        'PASSED'        { 'Green' }
-        'NOT REQUESTED' { 'Yellow' }
-        'NOT RUN'       { 'Yellow' }
-        default         { 'Red' }
+    $performanceColor = if ($testResult.Status -eq 'PASSED') {
+        'Green'
+    }
+    elseif ($testResult.Status -eq 'NOT REQUESTED' -or $testResult.Status -like 'NOT RUN*') {
+        'Yellow'
+    }
+    else {
+        'Red'
     }
 
     $label = "k6 $($testResult.TestType) test"
     Write-Host ("{0,-31}: {1}" -f $label, $testResult.Status) -ForegroundColor $performanceColor
 
-    if ($testResult.RunUrl) {
-        Write-Host "  Pipeline run: $($testResult.RunUrl)" -ForegroundColor Cyan
-        Write-Host '  Results artifact (if published): k6-performance-results'
+    if ($performanceRunUrl -and $requestedTests -contains $testResult.TestType) {
+        Write-Host "  Results artifact (if published): k6-$($testResult.TestType)-results"
         if ($testResult.Status -eq 'PASSED') {
             Write-Host "  Expected reports: $($testResult.TestType)-test-results.txt, $($testResult.TestType)-test-results.json"
         }
