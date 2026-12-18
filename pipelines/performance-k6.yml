@@ -6,7 +6,7 @@ pr: none
 
 parameters:
   - name: runSmoke
-    displayName: 'Run smoke test'
+    displayName: 'Smoke test (select at least one of the four tests)'
     type: boolean
     default: false
   - name: runLoad
@@ -32,17 +32,9 @@ variables:
   k6Image: 'grafana/k6:2.4.0'
 
 jobs:
-  # Empty manual selections fail clearly rather than reporting a successful test.
-  - ${{ if not(or(parameters.runSmoke, parameters.runLoad, parameters.runStress, parameters.runSpike)) }}:
-    - job: NoTestsSelected
-      displayName: 'Validate test selection'
-      steps:
-        - bash: |
-            echo "Select at least one performance test before running the pipeline." >&2
-            exit 1
-          displayName: 'No performance tests selected'
+  # Only selected jobs are expanded. An empty selection is not a valid job graph.
+  # Azure Pipelines validates the graph before scheduling any agent jobs.
 
-  # Smoke Test
   - ${{ if eq(parameters.runSmoke, true) }}:
     - template: templates/k6-test-job.yml
       parameters:
@@ -50,7 +42,6 @@ jobs:
         testType: smoke
         dependsOn: []
 
-  # Load Test
   - ${{ if eq(parameters.runLoad, true) }}:
     - template: templates/k6-test-job.yml
       parameters:
@@ -62,7 +53,6 @@ jobs:
         ${{ else }}:
           dependsOn: []
 
-  # Stress Test
   - ${{ if eq(parameters.runStress, true) }}:
     - template: templates/k6-test-job.yml
       parameters:
@@ -77,7 +67,6 @@ jobs:
         ${{ else }}:
           dependsOn: []
 
-  # Spike Test
   - ${{ if eq(parameters.runSpike, true) }}:
     - template: templates/k6-test-job.yml
       parameters:
