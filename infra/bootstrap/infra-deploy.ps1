@@ -1,7 +1,10 @@
 # infra/bootstrap/infra-deploy.ps1
 
+[CmdletBinding()]
 param(
-    [switch]$SkipPerformanceTests,
+    [ValidateSet('none', 'all', 'smoke', 'load', 'stress', 'spike')]
+    [string]$PerformanceTests = 'none',
+
     [string]$PerformancePipelineName = 'ecommerce-performance-testing'
 )
 
@@ -100,6 +103,8 @@ function Invoke-EcommercePipeline {
         [Parameter(Mandatory)]
         [string]$PipelineName,
 
+        [string[]]$PipelineParameters,
+
         [switch]$PreviewOnly
     )
 
@@ -145,13 +150,24 @@ function Invoke-EcommercePipeline {
     Write-Host "Target commit: $CommitSha"
 
     # Queue the pipeline at the explicitly verified Git revision.
-    $runJson = az pipelines run `
-        --organization $organization `
-        --project $project `
-        --id $pipelineId `
-        --branch "refs/heads/$Branch" `
-        --commit-id $CommitSha `
-        -o json
+    # Pass runtime parameters only when supplied; the master pipeline is unchanged.
+    $runArguments = @(
+        'pipelines', 'run'
+        '--organization', $organization
+        '--project', $project
+        '--id', $pipelineId
+        '--branch', "refs/heads/$Branch"
+        '--commit-id', $CommitSha
+        '-o', 'json'
+    )
+
+    if ($PipelineParameters) {
+        $runArguments += '--parameters'
+        $runArguments += $PipelineParameters
+        Write-Host "Pipeline parameters: $($PipelineParameters -join ', ')"
+    }
+
+    $runJson = & az @runArguments
 
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to queue pipeline '$PipelineName'."
@@ -641,56 +657,107 @@ if (@($verifiedDashboard.panels).Count -ne 4 -or
 
 Write-Host "Grafana dashboard imported successfully: 4 panels verified (UID: $($dashboard.uid))." -ForegroundColor Green
 
-# Mode A - Run smoke tests after application deployment and Grafana import.
+# Mode A - Optional performance validation after deployment and Grafana import.
 # Mode B remains available directly in Azure DevOps against existing infrastructure.
-$performanceRunId = $null
-$performanceRunUrl = $null
-$performanceStatus = 'NOT VERIFIED'
-$performanceError = $null
+$testTypes = @('smoke', 'load', 'stress', 'spike')
+$selection = $PerformanceTests.ToLowerInvariant()
+$requestedTests = @(
+    switch ($selection) {
+        'none' { }
+        'all'  { $testTypes }
+        default { $selection }
+    }
+)
 
-if ($SkipPerformanceTests) {
-    $performanceStatus = 'SKIPPED (requested)'
+$performanceError = $null
+$testResults = @(
+    foreach ($testType in $testTypes) {
+        [pscustomobject]@{
+            TestType = $testType
+            Status   = if ($requestedTests -contains $testType) { 'NOT RUN' } else { 'NOT REQUESTED' }
+            RunId    = $null
+            RunUrl   = $null
+        }
+    }
+)
+
+if ($requestedTests.Count -eq 0) {
+    Write-Host "`nPerformance testing not requested. No performance pipeline will be queued."
 }
 else {
-    try {
-        Write-Host "`nStarting E-Commerce performance testing (k6 smoke test)..."
-        $performanceRunId = Invoke-EcommercePipeline `
-            -PipelineName $PerformancePipelineName `
-            -Branch $branch `
-            -CommitSha $bootstrapCommitSha
+    Write-Host "`nSelected performance tests: $($requestedTests -join ', ')"
 
-        $performanceRunUrl = "$azdoOrgUrl/e-commerce-app/_build/results?buildId=$performanceRunId"
-        Write-Host "Performance pipeline: $performanceRunUrl" -ForegroundColor Cyan
+    # Run each selected profile sequentially. Stop on the first unsuccessful run.
+    foreach ($testType in $requestedTests) {
+        $testResult = $testResults | Where-Object { $_.TestType -eq $testType }
 
-        $performanceRun = Wait-EcommercePipeline `
-            -PipelineName $PerformancePipelineName `
-            -RunId $performanceRunId `
-            -TimeoutMinutes 30
+        try {
+            $testResult.Status = 'NOT VERIFIED'
+            Write-Host "`nStarting E-Commerce performance testing (k6 $testType test)..."
 
-        if ($performanceRun.result -ne 'succeeded') {
-            $performanceStatus = "NOT PASSED (pipeline result: $($performanceRun.result))"
-            throw "Performance pipeline run $performanceRunId completed with result: $($performanceRun.result)."
+            $testResult.RunId = Invoke-EcommercePipeline `
+                -PipelineName $PerformancePipelineName `
+                -Branch $branch `
+                -CommitSha $bootstrapCommitSha `
+                -PipelineParameters "testType=$testType"
+
+            $testResult.RunUrl = "$azdoOrgUrl/e-commerce-app/_build/results?buildId=$($testResult.RunId)"
+            Write-Host "Performance pipeline: $($testResult.RunUrl)" -ForegroundColor Cyan
+
+            $performanceRun = Wait-EcommercePipeline `
+                -PipelineName $PerformancePipelineName `
+                -RunId $testResult.RunId `
+                -TimeoutMinutes 30
+
+            if ($performanceRun.result -ne 'succeeded') {
+                $testResult.Status = "NOT PASSED (pipeline result: $($performanceRun.result))"
+                throw "k6 $testType test pipeline run $($testResult.RunId) completed with result: $($performanceRun.result)."
+            }
+
+            # The pipeline succeeds only when the test passes and both reports
+            # are present and published by the existing artifact task.
+            $testResult.Status = 'PASSED'
         }
-        $performanceStatus = 'PASSED'
-    }
-    catch {
-        $performanceError = $_
-        Write-Warning "Infrastructure remains deployed. Performance testing did not complete successfully: $($_.Exception.Message)"
+        catch {
+            $performanceError = $_
+            Write-Warning "Infrastructure remains deployed. Performance testing stopped: $($_.Exception.Message)"
+            break
+        }
     }
 }
 
 $executionTimer.Stop()
+$passedCount = @($testResults | Where-Object { $_.Status -eq 'PASSED' }).Count
+
 Write-Host "`n==============================================="
 Write-Host " E-Commerce v1.4.2 - Workflow Summary"
 Write-Host "==============================================="
 Write-Host 'Infrastructure and application : PASSED' -ForegroundColor Green
 Write-Host 'Grafana dashboard import       : VERIFIED (UID and four panels)' -ForegroundColor Green
-$performanceColor = if ($performanceStatus -eq 'PASSED') { 'Green' } elseif ($SkipPerformanceTests) { 'Yellow' } else { 'Red' }
-Write-Host "k6 smoke test                  : $performanceStatus" -ForegroundColor $performanceColor
-if ($performanceRunUrl) {
-    Write-Host "Performance pipeline run       : $performanceRunUrl" -ForegroundColor Cyan
-    Write-Host 'Results artifact (if published): k6-performance-results'
+Write-Host "Performance test selection     : $selection"
+
+foreach ($testResult in $testResults) {
+    $performanceColor = switch ($testResult.Status) {
+        'PASSED'        { 'Green' }
+        'NOT REQUESTED' { 'Yellow' }
+        'NOT RUN'       { 'Yellow' }
+        default         { 'Red' }
+    }
+
+    $label = "k6 $($testResult.TestType) test"
+    Write-Host ("{0,-31}: {1}" -f $label, $testResult.Status) -ForegroundColor $performanceColor
+
+    if ($testResult.RunUrl) {
+        Write-Host "  Pipeline run: $($testResult.RunUrl)" -ForegroundColor Cyan
+        Write-Host '  Results artifact (if published): k6-performance-results'
+        if ($testResult.Status -eq 'PASSED') {
+            Write-Host "  Expected reports: $($testResult.TestType)-test-results.txt, $($testResult.TestType)-test-results.json"
+        }
+    }
 }
+
+Write-Host "Selected tests passed          : $passedCount/$($requestedTests.Count)"
+Write-Host "Expected files from passed runs: $($passedCount * 2)"
 Write-Host "Total elapsed time             : $($executionTimer.Elapsed.ToString('hh\:mm\:ss'))"
 Write-Host "==============================================="
 
@@ -698,9 +765,9 @@ if ($performanceError) {
     throw $performanceError
 }
 
-if ($SkipPerformanceTests) {
-    Write-Host 'Deployment completed successfully; performance tests were skipped.' -ForegroundColor Yellow
+if ($requestedTests.Count -eq 0) {
+    Write-Host 'Deployment completed successfully; no performance tests were requested.' -ForegroundColor Green
 }
 else {
-    Write-Host 'End-to-end deployment and smoke tests completed successfully.' -ForegroundColor Green
+    Write-Host 'End-to-end deployment and all selected performance tests completed successfully.' -ForegroundColor Green
 }
