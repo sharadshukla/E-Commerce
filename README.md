@@ -4,11 +4,13 @@ This repository extends the open-source [Instana Robot Shop](https://github.com/
 
 Robot Shop includes ten application images and supporting Redis and RabbitMQ services. The platform work covers the Azure resources and delivery workflow needed to run this distributed sample on AKS.
 
-**Current implementation: v1.4.1 — managed metrics observability with Azure Monitor and Grafana.**
+**Current implementation: v1.4.2 — containerized k6 performance testing integrated with Azure DevOps.**
 
 ## Contents
 
 - [Project evolution](#project-evolution)
+- [v1.4.2 capabilities](#v142-capabilities)
+- [Performance testing](#performance-testing)
 - [v1.4.1 capabilities](#v141-capabilities)
 - [Architecture and workflow](#architecture-and-workflow)
 - [Identity and access decisions](#identity-and-access-decisions)
@@ -24,7 +26,7 @@ Robot Shop includes ten application images and supporting Redis and RabbitMQ ser
 
 ## Project evolution
 
-Each release builds on the previous platform milestone. The release history gives the context; this README focuses on the v1.4.1 implementation.
+Each release builds on the previous platform milestone. The release history gives the context; this README focuses on the v1.4.2 implementation.
 
 | Release | Main platform milestone |
 |---|---|
@@ -33,11 +35,81 @@ Each release builds on the previous platform milestone. The release history give
 | [v1.2.0](https://github.com/sharadshukla/E-Commerce/releases/tag/v1.2.0) | Added Helm CD with workload identity federation and namespace-scoped Kubernetes RBAC. AKS nodes pull images through the kubelet managed identity. |
 | [v1.3.0](https://github.com/sharadshukla/E-Commerce/releases/tag/v1.3.0) | Added PowerShell lifecycle orchestration, a temporary Linux self-hosted agent, the Infrastructure → Docker CI → Helm CD master pipeline, and guarded cleanup. |
 | [v1.4.0](https://github.com/sharadshukla/E-Commerce/releases/tag/v1.4.0) | Added managed-identity Container Insights, Log Analytics, KQL investigations, restart alerting, and monitoring-resource cleanup. |
-| **v1.4.1** | Added Azure Monitor Workspace, AKS Managed Prometheus, Azure Managed Grafana, and a four-panel workload dashboard. |
+| [v1.4.1](https://github.com/sharadshukla/E-Commerce/releases/tag/v1.4.1) | Added Azure Monitor Workspace, AKS Managed Prometheus, Azure Managed Grafana, and a four-panel workload dashboard. |
+| **v1.4.2** | Adds containerized k6 smoke, load, stress and spike testing with optional deployment integration and a standalone Azure DevOps pipeline. |
+
+## v1.4.2 capabilities
+
+The performance pipeline extends the existing delivery and observability platform. k6 runs in Docker on the Azure-hosted Linux pipeline agent against the deployed Robot Shop endpoint. No local k6 installation, Azure Load Testing service or Grafana Cloud k6 subscription is required.
+
+Version-controlled JavaScript profiles define virtual users, checks and thresholds. A reusable job template discovers the application endpoint, runs the selected profile and publishes test-specific text and JSON summaries. The tests exercise a limited HTTP journey, not a complete checkout or browser session.
+
+## Performance testing
+
+### Architecture
+
+~~~mermaid
+flowchart TD
+    P["Azure DevOps performance pipeline"] --> A["Azure-hosted self-hosted Linux agent"]
+    A --> K["Docker: Grafana k6"]
+    K -->|HTTP requests| W["Robot Shop on AKS"]
+    K --> R["Text and JSON summaries"]
+    R --> F["Pipeline artifacts"]
+    W --> M["Managed Prometheus / Azure Monitor"]
+    M --> G["Azure Managed Grafana"]
+~~~
+
+k6 results are pipeline artifacts. Grafana shows Kubernetes workload metrics through the separate Azure Monitor path; k6 metrics are not streamed into Grafana.
+
+### Choose a testing mode
+
+**Mode A — deployment-integrated.** From the repository root in PowerShell, after configuring the prerequisites below:
+
+~~~powershell
+# Default: deploy without performance tests
+.\infra\bootstrap\infra-deploy.ps1
+
+# Choose all tests or specific profiles
+.\infra\bootstrap\infra-deploy.ps1 -PerformanceTests all
+.\infra\bootstrap\infra-deploy.ps1 -PerformanceTests smoke,load
+.\infra\bootstrap\infra-deploy.ps1 -PerformanceTests load,stress,spike
+~~~
+
+A single profile can also be passed as `-PerformanceTests smoke`, `load`, `stress` or `spike`. The bootstrap first deploys the platform and imports the Grafana dashboard, then queues one performance pipeline run for the selected profiles and waits for its result. With no selection, no performance pipeline is queued. If testing fails, the deployed infrastructure remains available for investigation and guarded cleanup. Fresh end-to-end validation of the revised single-run Mode A is pending.
+
+**Mode B — standalone.** Run the `ecommerce-performance-testing` pipeline in Azure DevOps against an already deployed application. Select one or more of `runSmoke`, `runLoad`, `runStress` and `runSpike`. All default to false; select at least one. An empty selection produces no valid job graph. This mode does not provision infrastructure. The AKS deployment and the self-hosted agent must still be running; cleanup removes the temporary agent.
+
+~~~mermaid
+flowchart TD
+    A["Mode A: deployment bootstrap"] --> S{"Tests selected?"}
+    S -->|No| N["Finish without performance pipeline"]
+    S -->|Yes| Q["One performance pipeline run"]
+    B["Mode B: manual pipeline run"] --> Q
+    Q --> J["Selected jobs in order"]
+    J --> T["Smoke → Load → Stress → Spike"]
+    T --> F["Test artifacts and pipeline status"]
+~~~
+
+Only selected jobs are included. Each selected job depends on the preceding selected job; normal Azure Pipelines success conditions prevent downstream jobs from running after a failed dependency. The job template centralizes endpoint discovery, Docker execution, timeouts and artifact publishing.
+
+### Profiles and results
+
+| Profile | Workload | Thresholds |
+|---|---|---|
+| Smoke | 1 VU for 30s; basic availability | HTTP failure rate = 0; p95 < 2,000 ms; checks = 100% |
+| Load | Ramp 0→10→20 VUs and back to 0 over 3m30s | HTTP failure rate < 1%; p95 < 2,000 ms; checks > 99% |
+| Stress | Step from 0 through 20, 40, 60 and 80 VUs, then ramp down over 6m30s | Same thresholds as load |
+| Spike | Baseline 10 VUs, rise to 80 in 5s, return to 10 and ramp down over 3m10s | Same thresholds as load |
+
+These are test thresholds, not production SLOs. Profiles share [common.js](tests/performance/common.js), which checks the homepage, catalogue categories, catalogue products and user ID endpoint, with a one-second pause per iteration. It does not cover cart, payment or checkout. See [performance testing notes](docs/performance-testing.md) for stage timings, result interpretation and prerequisites.
+
+Each successful selected job publishes `k6-<type>-results` with `<type>-test-results.txt` and `<type>-test-results.json`. If all four complete and publish, expect four artifacts and eight files. Failed tests may still publish available reports; artifact presence alone does not mean thresholds passed.
+
+**Validation status:** Individual profiles, standalone execution, multi-selection runs and workload monitoring have been verified during implementation. Final fresh deployment validation of the revised single-run Mode A, including the no-test path and all four jobs with eight files, remains pending. No capacity or production readiness conclusion is implied.
 
 ## v1.4.1 capabilities
 
-This release extends the v1.4.0 logging and alerting foundation with a metrics view. Logs help investigate events and restart patterns; Prometheus metrics make workload readiness and resource usage visible. The two monitoring paths have separate destinations and purposes.
+The v1.4.1 milestone extends the v1.4.0 logging and alerting foundation with a metrics view. Logs help investigate events and restart patterns; Prometheus metrics make workload readiness and resource usage visible. The two monitoring paths have separate destinations and purposes.
 
 | Capability | Rationale | Implementation and outcome |
 |---|---|---|
@@ -56,14 +128,18 @@ The PowerShell bootstrap validates the local checkout, provisions a temporary Li
 flowchart TD
     Operator["Local workstation"] --> Bootstrap["PowerShell bootstrap"]
     Bootstrap --> Agent["Temporary Linux self-hosted agent"]
-    Agent --> Pipeline["Azure DevOps master pipeline"]
+    Bootstrap --> Pipeline["Azure DevOps master pipeline"]
+    Agent -.->|Runs jobs| Pipeline
     Pipeline --> Infra["Infrastructure: Bicep and monitoring"]
     Infra --> Build["Docker CI: ten images to ACR"]
     Build --> Deploy["Helm CD: Robot Shop to AKS"]
     Deploy --> Post["Local endpoint discovery and Grafana dashboard import"]
+    Post --> Choice{"Performance tests requested?"}
+    Choice -->|Yes| Perf["Performance pipeline"]
+    Choice -->|No| Done["Finish"]
 ~~~
 
-The master pipeline has three responsibilities:
+The master pipeline has three responsibilities (performance testing is a separate optional pipeline):
 
 1. **Infrastructure:** deploys ACR, AKS, Kubernetes access, Log Analytics and Container Insights alerting; when enabled, it also deploys AMW and Grafana and enables Managed Prometheus.
 2. **Docker CI:** builds and pushes the ten application images to ACR with a shared pipeline Build ID tag.
@@ -121,7 +197,7 @@ Azure RBAC governs Azure resources; Kubernetes RBAC governs Kubernetes API opera
 
 ## Deployment prerequisites
 
-The bootstrap automates the deployment after Azure and Azure DevOps prerequisites are configured. It is not a zero-setup deployment.
+The bootstrap automates deployment after Azure and Azure DevOps prerequisites are configured. Performance testing additionally requires the registered performance pipeline, its authorized WIF connection, and an online agent with Docker and access to the application.
 
 - An Azure subscription with permissions to provision the project resources and create the required scoped role assignments.
 - The resource groups `e-commerce-app`, `ecommerce-bootstrap-rg`, and `ecommerce-security-rg`.
@@ -129,13 +205,14 @@ The bootstrap automates the deployment after Azure and Azure DevOps prerequisite
 - Azure DevOps organization/project, agent pool `ecommerce-linux-pool`, master pipeline `ecommerce-master-deployment`, and WIF service connections `sc-az-ecommerce-wif` and `sc-az-ecommerce-aks-bootstrap-wif`.
 - Persistent AKS administrator and Grafana administrator Entra groups. The Grafana group is `sg-ecommerce-grafana-admins`; the signed-in user needs membership before dashboard import.
 - Scoped role grants for the service connections, including conditional role-assignment delegation required by Bicep. The Helm RoleBinding subject must match the service principal used by the Helm connection.
+- Register the `ecommerce-performance-testing` pipeline against [pipelines/performance-k6.yml](pipelines/performance-k6.yml) in the same Azure DevOps project. The Linux agent needs Docker, Azure CLI, PowerShell, `kubectl` and `kubelogin`, plus outbound access to pull `grafana/k6:2.4.0`. The `sc-az-ecommerce-wif` connection must be authorized for the pipeline and able to discover the AKS service.
 - These master-pipeline variables:
 
 | Variable | Type | Purpose |
 |---|---|---|
 | `aksAdminGroupObjectId` | Regular | Object ID of the AKS administrator group. |
 | `monitoringAlertEmail` | Secret | Recipient for the Container Insights restart alert. |
-| `deployMetricsWorkspace` | Regular | Set to `true` to deploy the v1.4.1 metrics workspace and Grafana. |
+| `deployMetricsWorkspace` | Regular | Set to `true` for the documented deployment; the local bootstrap expects Grafana after the master pipeline. |
 | `grafanaAdminGroupObjectId` | Regular | Object ID of `sg-ecommerce-grafana-admins`. |
 
 - A local workstation with Git, PowerShell, Azure CLI and Bicep, the Azure DevOps CLI extension, `kubectl`, and `kubelogin`. The bootstrap expects the SSH public key at `$HOME/.ssh/ecommerce-agent.pub`.
@@ -203,9 +280,9 @@ The cleanup validates the subscription and resource inventory, blocks unexpected
 
 ## End-to-end results
 
-The full Infrastructure → Docker CI → Helm CD workflow completed successfully. Ten application images were published to ACR, and the Robot Shop release ran on AKS. The application endpoint was reachable; the dashboard imported into a freshly provisioned Grafana instance; and all four panels displayed live metrics. The Ready Pods panel showed 12 ready pods. The guarded cleanup removed 26 discovered project targets while preserving shared resources.
+The v1.4.1 platform validation completed the Infrastructure → Docker CI → Helm CD workflow successfully. Ten application images were published to ACR, and the Robot Shop release ran on AKS. The application endpoint was reachable; the dashboard imported into a freshly provisioned Grafana instance; and all four panels displayed live metrics. The Ready Pods panel showed 12 ready pods. The guarded cleanup removed 26 discovered project targets while preserving shared resources.
 
-The following figures connect the successful pipeline stages to the deployed application and the v1.4.1 observability result. The pipeline capture records a successful run during implementation; later changes refined the local dashboard-import and cleanup flows and documentation without changing the pipeline stages. The final deployment and cleanup were validated end to end.
+The following historical figures document the deployed application and v1.4.1 observability foundation; they are not k6 results. The pipeline capture records a successful run during implementation; later changes refined the local dashboard-import and cleanup flows and documentation without changing the pipeline stages. The v1.4.1 deployment and cleanup were validated end to end.
 
 **Figure 1 — Azure DevOps master pipeline.** Infrastructure provisioning, Docker image publishing, AKS access validation, and Helm deployment all succeeded.
 
@@ -233,6 +310,8 @@ Cleanup validation also exposed an Azure dependency-ordering issue: AKS deletion
 
 The key learning is to keep deployment artifacts unchanged where possible and validate the outcome, not just resource creation. A dashboard that exists is not necessarily a working dashboard. Azure RBAC and Kubernetes RBAC govern different APIs; `AcrPull` belongs on the AKS kubelet identity because that is the identity nodes use to pull images.
 
+For v1.4.2, separating test execution from provisioning allows repeat runs without rebuilding the environment. A single parameterized pipeline retains per-profile results while sequencing selected jobs. Correlating those results with the Grafana workload window helps investigate latency and failures; the existing dashboard does not ingest k6 metrics.
+
 ## Security and limitations
 
 - Robot Shop is an upstream demonstration application, not a production-ready commerce system.
@@ -246,19 +325,22 @@ The key learning is to keep deployment artifacts unchanged where possible and va
 
 Potential next steps include:
 
-1. Moving orchestration from the local Windows workstation to Microsoft-hosted agents or an Azure Linux host; an on-demand agent VM lifecycle, potentially orchestrated with Azure Functions, is a longer-term direction.
-2. Extending AKS observability and alerting based on operational needs.
-3. Evaluating Key Vault integration for application secrets where the sample application supports it.
-4. Exploring AI-assisted Kubernetes troubleshooting using verified logs and metrics, with controlled and auditable actions.
+1. Add performance regression analysis, broader API coverage and explicit SLIs, SLOs and error budgets; evaluate direct k6 metric integration separately.
+2. Moving orchestration from the local Windows workstation to Microsoft-hosted agents or an Azure Linux host; an on-demand agent VM lifecycle, potentially orchestrated with Azure Functions, is a longer-term direction.
+3. Extending AKS observability and alerting based on operational needs.
+4. Evaluating Key Vault integration for application secrets where the sample application supports it.
+5. Exploring AI-assisted Kubernetes troubleshooting using verified logs and metrics, with controlled and auditable actions.
+6. Make prerequisite provisioning idempotent where practical: reconcile resource groups, configuration and pipeline setup with existing state. Keep approval of privileged role grants, Entra group membership and secret/PAT entry under explicit administrative control.
 
 ## Repository guide
 
 - `infra/main.bicep` and `infra/modules/` — AKS, ACR, Log Analytics, alerts, Azure Monitor Workspace, and Azure Managed Grafana.
 - `infra/bootstrap/` — temporary agent infrastructure, deployment orchestration, and guarded cleanup.
 - `ansible/` — Linux agent setup and toolchain configuration.
+- [Performance pipeline](pipelines/performance-k6.yml), [job template](pipelines/templates/k6-test-job.yml) and [profiles](tests/performance/) — optional k6 testing.
 - `azure-pipelines-master.yml` and `pipelines/` — Infrastructure → Docker CI → Helm CD orchestration.
 - `AKS/rbac/` and `AKS/helm/` — Kubernetes permissions and the Robot Shop Helm chart.
 - `docs/grafana/ecommerce-aks-workload-dashboard.json` — source-controlled dashboard definition.
 - [`docs/observability-notes.md`](docs/observability-notes.md) — v1.4.1 metrics architecture, implementation decisions, validation, and operating notes.
 
-The upstream application is distributed under the included [LICENSE](LICENSE). Optional legacy load-generation materials are separate from the verified AKS deployment path.
+The upstream [Robot Shop](https://github.com/instana/robot-shop) application is distributed under the included [LICENSE](LICENSE). The upstream [Locust load generator](load-gen/README.md) and [load compose file](docker-compose-load.yaml) remain in the repository as legacy material; the Azure performance pipeline uses k6 instead. Container Insights already supplies the platform's centralized container logging, so a separate Fluentd workflow is not required for this deployment path.

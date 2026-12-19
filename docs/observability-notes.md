@@ -2,6 +2,8 @@
 
 The v1.4.1 observability work adds managed metrics collection and visualization to the Azure E-Commerce platform. These notes explain the design, its integration with the existing logging path, the dashboard-import challenge, and the verified outcome.
 
+v1.4.2 adds a separate [k6 performance-testing workflow](performance-testing.md). During a test, use the Grafana dashboard to inspect pod readiness, CPU, memory and restarts over the same time window. k6 results are Azure DevOps artifacts; they are not ingested into Managed Prometheus or Grafana by this implementation.
+
 ## Contents
 
 - [Why metrics observability](#why-metrics-observability)
