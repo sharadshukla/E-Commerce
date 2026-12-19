@@ -116,20 +116,61 @@ steps:
             throw 'grafanaAdminGroupObjectId must be the GUID object ID of the Grafana administrators Entra group.'
         }
 
-        az deployment group create `
-          --resource-group e-commerce-app `
-          --name ecommerce-acr-deployment `
-          --template-file infra/main.bicep `
-          --parameters `
-              location=eastus `
-              acrName=ecommerceregistrynew `
-              aksAdminGroupObjectId=$aksAdminGroupObjectId `
-              alertEmail=$alertEmail `
-              deployMetricsWorkspace=$deployMetrics `
-              grafanaAdminGroupObjectId=$grafanaAdminGroupObjectId
+        # Handle transient Azure Monitor workspace availability failures.
+        $retryDelays = @(30, 60, 90)
+        $maxAttempts = $retryDelays.Count + 1
 
-        if ($LASTEXITCODE -ne 0) {
-            throw "Azure infrastructure deployment failed."
+        # Allow explicit handling of Azure CLI exit codes.
+        $PSNativeCommandUseErrorActionPreference = $false
+
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+
+            Write-Host "Azure infrastructure deployment attempt $attempt of $maxAttempts..."
+
+            $deploymentOutput = az deployment group create `
+            --resource-group e-commerce-app `
+            --name ecommerce-acr-deployment `
+            --template-file infra/main.bicep `
+            --mode Incremental `
+            --parameters `
+                location=eastus `
+                acrName=ecommerceregistrynew `
+                aksAdminGroupObjectId=$aksAdminGroupObjectId `
+                alertEmail=$alertEmail `
+                deployMetricsWorkspace=$deployMetrics `
+                grafanaAdminGroupObjectId=$grafanaAdminGroupObjectId `
+            --query "properties.provisioningState" `
+            -o tsv 2>&1
+
+            $deploymentExitCode = $LASTEXITCODE
+            $deploymentMessage = $deploymentOutput -join "`n"
+
+            if ($deploymentExitCode -eq 0) {
+                Write-Host "Infrastructure deployment succeeded on attempt $attempt."
+                break
+            }
+
+            Write-Host $deploymentMessage
+
+            $isTransientWorkspaceError = (
+                $deploymentMessage -match 'monitoring-alerts-deployment' -and
+                $deploymentMessage -match 'The workspace could not be found'
+            )
+
+            if (-not $isTransientWorkspaceError) {
+                throw "Azure infrastructure deployment failed with a non-retryable error."
+            }
+
+            if ($attempt -eq $maxAttempts) {
+                throw "Azure infrastructure deployment failed after $maxAttempts attempts."
+            }
+
+            $delay = $retryDelays[$attempt - 1]
+
+            Write-Warning "Monitoring workspace is temporarily unavailable."
+            Write-Host "Retrying infrastructure deployment in $delay seconds..."
+
+            Start-Sleep -Seconds $delay
         }
 
         Write-Host "Azure infrastructure deployment completed successfully!"
