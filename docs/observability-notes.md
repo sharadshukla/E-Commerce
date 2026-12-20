@@ -2,6 +2,8 @@
 
 The v1.4.1 observability work adds managed metrics collection and visualization to the Azure E-Commerce platform. These notes explain the design, its integration with the existing logging path, the dashboard-import challenge, and the verified outcome.
 
+v1.4.2 adds a separate [k6 performance-testing workflow](performance-testing.md). During a test, use the Grafana dashboard to inspect pod readiness, CPU, memory and restarts over the same time window. k6 results are Azure DevOps artifacts; they are not ingested into Managed Prometheus or Grafana by this implementation. The [v1.4.2 dashboard evidence](../README.md#workload-metrics-during-testing) shows 12 ready pods and CPU, memory and restart panels. Compare the dashboard time range with the test run; workload metrics alone cannot attribute a change to a specific k6 profile.
+
 ## Contents
 
 - [Why metrics observability](#why-metrics-observability)
@@ -70,6 +72,19 @@ The dashboard definition is source-controlled at [`docs/grafana/ecommerce-aks-wo
 2. **Container CPU Usage by Pod** — CPU usage series grouped by pod.
 3. **Container Memory Usage by Pod** — working-set memory grouped by pod.
 4. **Container Restarts (15 min)** — restart increases over a 15-minute window.
+
+### Interpreting workload metrics during performance testing
+
+| Metric | Interpretation |
+|---|---|
+| CPU usage by pod (cores) | Aggregated CPU usage rate over the query window. For example, 0.09 cores equals 90 millicores, or 9% of one CPU core; it is not 9% of the node capacity or the pod's CPU limit. |
+| Memory usage by pod (MiB) | Aggregated container working-set memory, expressed in mebibytes. Compare it with configured requests and limits to assess memory headroom; the value alone is not a utilization percentage. |
+| Ready pods | Number of pods reporting readiness at the evaluation time. Compare changes with the test window and rollout state. |
+| Container restarts (15 min) | Increase in container restart counters over the rolling 15-minute window, grouped by pod. A zero increase indicates no observed restarts in that window, not zero lifetime restarts. |
+
+Use these metrics alongside k6 latency, failure rate and checks for the same time range. CPU and memory changes indicate workload behavior, but alone cannot identify a bottleneck or establish production capacity.
+
+### Import workflow
 
 After the master pipeline succeeds, the local PowerShell bootstrap:
 

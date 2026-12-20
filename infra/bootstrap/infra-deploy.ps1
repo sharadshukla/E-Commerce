@@ -1,6 +1,33 @@
 # infra/bootstrap/infra-deploy.ps1
 
+[CmdletBinding()]
+param(
+    [ValidateSet('none', 'all', 'smoke', 'load', 'stress', 'spike')]
+    [string[]]$PerformanceTests = @('none'),
+
+    [string]$PerformancePipelineName = 'ecommerce-performance-testing'
+)
+
 $ErrorActionPreference = "Stop"
+
+# Validate and normalize the selection before provisioning any Azure resources.
+$testTypes = @('smoke', 'load', 'stress', 'spike')
+$selection = @($PerformanceTests | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique)
+
+if ($selection.Count -eq 0 -or
+    ($selection.Count -gt 1 -and ($selection -contains 'none' -or $selection -contains 'all'))) {
+    throw "Use 'none' or 'all' alone, or select one or more individual performance tests."
+}
+
+$requestedTests = @(
+    if ($selection -contains 'all') {
+        $testTypes
+    }
+    elseif ($selection -notcontains 'none') {
+        $testTypes | Where-Object { $selection -contains $_ }
+    }
+)
+
 $executionTimer = [System.Diagnostics.Stopwatch]::StartNew()
 
 # Deployment configuration
@@ -83,8 +110,8 @@ function Wait-AzureDevOpsAgentOnline {
 }
 
 
-# Azure DevOps CLI - Master Pipeline Orchestration
-function Invoke-EcommerceMasterPipeline {
+# Azure DevOps CLI - Pipeline Orchestration
+function Invoke-EcommercePipeline {
     param(
         [Parameter(Mandatory)]
         [string]$Branch,
@@ -92,12 +119,16 @@ function Invoke-EcommerceMasterPipeline {
         [Parameter(Mandatory)]
         [string]$CommitSha,
 
+        [Parameter(Mandatory)]
+        [string]$PipelineName,
+
+        [string[]]$PipelineParameters,
+
         [switch]$PreviewOnly
     )
 
     $organization = 'https://dev.azure.com/sharadshukla19'
     $project = 'e-commerce-app'
-    $pipelineName = 'ecommerce-master-deployment'
 
     # The standard CLI run command does not provide a YAML preview.
     if ($PreviewOnly) {
@@ -108,7 +139,7 @@ function Invoke-EcommerceMasterPipeline {
         throw "Invalid Git commit SHA: expected 40 hexadecimal characters."
     }
 
-    # Locate the registered master pipeline.
+    # Locate the registered pipeline.
     $pipelineJson = az pipelines list `
         --organization $organization `
         --project $project `
@@ -128,26 +159,37 @@ function Invoke-EcommerceMasterPipeline {
     )
 
     if ($matches.Count -ne 1) {
-        throw "Expected exactly one master pipeline named '$pipelineName'; found $($matches.Count)."
+        throw "Expected exactly one pipeline named '$pipelineName'; found $($matches.Count)."
     }
 
     $pipelineId = $matches[0].id
 
-    Write-Host "Master pipeline found: $pipelineName (ID: $pipelineId)"
+    Write-Host "Pipeline found: $pipelineName (ID: $pipelineId)"
     Write-Host "Target branch: $Branch"
     Write-Host "Target commit: $CommitSha"
 
     # Queue the pipeline at the explicitly verified Git revision.
-    $runJson = az pipelines run `
-        --organization $organization `
-        --project $project `
-        --id $pipelineId `
-        --branch "refs/heads/$Branch" `
-        --commit-id $CommitSha `
-        -o json
+    # Pass runtime parameters only when supplied; the master pipeline is unchanged.
+    $runArguments = @(
+        'pipelines', 'run'
+        '--organization', $organization
+        '--project', $project
+        '--id', $pipelineId
+        '--branch', "refs/heads/$Branch"
+        '--commit-id', $CommitSha
+        '-o', 'json'
+    )
+
+    if ($PipelineParameters) {
+        $runArguments += '--parameters'
+        $runArguments += $PipelineParameters
+        Write-Host "Pipeline parameters: $($PipelineParameters -join ', ')"
+    }
+
+    $runJson = & az @runArguments
 
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to queue the master pipeline."
+        throw "Failed to queue pipeline '$PipelineName'."
     }
 
     $result = ($runJson -join "`n") | ConvertFrom-Json
@@ -162,18 +204,21 @@ function Invoke-EcommerceMasterPipeline {
         throw "Queued pipeline revision does not match the requested commit. Run ID: $($result.id). Inspect or cancel this run."
     }
 
-    Write-Host "Master pipeline queued successfully."
+    Write-Host "Pipeline '$PipelineName' queued successfully."
     Write-Host "Run ID: $($result.id)"
 
     return [int]$result.id
 }
 
-# Azure DevOps CLI - Master Pipeline Run Monitoring
+# Azure DevOps CLI - Pipeline Run Monitoring
 
-function Wait-EcommerceMasterPipeline {
+function Wait-EcommercePipeline {
     param(
         [Parameter(Mandatory)]
         [int]$RunId,
+
+        [Parameter(Mandatory)]
+        [string]$PipelineName,
 
         [int]$TimeoutMinutes = 90,
         [int]$PollSeconds = 20
@@ -193,30 +238,25 @@ function Wait-EcommerceMasterPipeline {
             -o json
 
         if ($LASTEXITCODE -ne 0) {
-            throw "Failed to retrieve master pipeline run $RunId."
+            throw "Failed to retrieve pipeline run $RunId."
         }
 
         $run = ($runJson -join "`n") | ConvertFrom-Json
 
         if (-not $run -or -not $run.status) {
-            throw "Invalid response for master pipeline run $RunId."
+            throw "Invalid response for pipeline run $RunId."
         }
 
-        Write-Host "Master pipeline run $RunId - Status: $($run.status), Result: $($run.result)"
+        Write-Host "$PipelineName run $RunId - Status: $($run.status), Result: $($run.result)"
 
         if ($run.status -eq 'completed') {
-            if ($run.result -eq 'succeeded') {
-                Write-Host 'Master pipeline completed successfully.' -ForegroundColor Green
-                return
-            }
-
-            throw "Master pipeline run $RunId completed with result: $($run.result)"
+            return $run
         }
 
         Start-Sleep -Seconds $PollSeconds
     }
 
-    throw "Master pipeline run $RunId did not complete within $TimeoutMinutes minutes. Check Azure DevOps before retrying."
+    throw "$PipelineName run $RunId did not complete within $TimeoutMinutes minutes. Check Azure DevOps before retrying."
 }
 
 # Verify Git branch and commit
@@ -455,13 +495,20 @@ Wait-AzureDevOpsAgentOnline
 
 Write-Host "Starting E-Commerce master pipeline..."
 
-$masterRunId = Invoke-EcommerceMasterPipeline `
+$masterPipelineName = 'ecommerce-master-deployment'
+$masterRunId = Invoke-EcommercePipeline `
+    -PipelineName $masterPipelineName `
     -Branch $branch `
     -CommitSha $bootstrapCommitSha
 
 Write-Host "Monitoring E-Commerce master pipeline..."
 
-Wait-EcommerceMasterPipeline -RunId $masterRunId
+$masterRun = Wait-EcommercePipeline `
+    -PipelineName $masterPipelineName -RunId $masterRunId
+if ($masterRun.result -ne 'succeeded') {
+    throw "Master pipeline run $masterRunId completed with result: $($masterRun.result)"
+}
+Write-Host 'Master pipeline completed successfully.' -ForegroundColor Green
 
 
 # Post-deployment: discover and display the Robot Shop URL.
@@ -469,7 +516,7 @@ Wait-EcommerceMasterPipeline -RunId $masterRunId
 # an otherwise successful master pipeline deployment.
 
 Write-Host "`n===============================================" -ForegroundColor Green
-Write-Host " E-Commerce v1.4.1 - Deployment Successful!" -ForegroundColor Green
+Write-Host " E-Commerce v1.4.2 - Application Deployed" -ForegroundColor Green
 Write-Host "===============================================" -ForegroundColor Green
 
 Write-Host "`nApplication endpoint discovery:"
@@ -629,7 +676,172 @@ if (@($verifiedDashboard.panels).Count -ne 4 -or
 
 Write-Host "Grafana dashboard imported successfully: 4 panels verified (UID: $($dashboard.uid))." -ForegroundColor Green
 
-$executionTimer.Stop()
-Write-Host "`nDeployment workflow completed. Total elapsed time: $($executionTimer.Elapsed.ToString('hh\:mm\:ss'))" -ForegroundColor Green
+# Mode A - Optional performance validation after deployment and Grafana import.
+# Mode B remains available directly in Azure DevOps against existing infrastructure.
+$performanceError = $null
+$performanceRunId = $null
+$performanceRunUrl = $null
+$testResults = @(
+    foreach ($testType in $testTypes) {
+        [pscustomobject]@{
+            TestType = $testType
+            Status   = if ($requestedTests -contains $testType) { 'NOT RUN' } else { 'NOT REQUESTED' }
+        }
+    }
+)
 
-Write-Host 'End-to-end infrastructure and application deployment completed successfully.' -ForegroundColor Green
+if ($requestedTests.Count -eq 0) {
+    Write-Host "`nPerformance testing not requested. No performance pipeline will be queued."
+}
+else {
+    Write-Host "`nSelected performance tests: $($requestedTests -join ', ')"
+
+    # Explicitly pass all four flags to the single multi-job pipeline run.
+    $parameterNames = @{
+        smoke  = 'runSmoke'
+        load   = 'runLoad'
+        stress = 'runStress'
+        spike  = 'runSpike'
+    }
+    $pipelineParameters = @(
+        foreach ($testType in $testTypes) {
+            $enabled = ($requestedTests -contains $testType).ToString().ToLowerInvariant()
+            "$($parameterNames[$testType])=$enabled"
+        }
+    )
+
+    try {
+        foreach ($testResult in $testResults) {
+            if ($requestedTests -contains $testResult.TestType) {
+                $testResult.Status = 'NOT VERIFIED'
+            }
+        }
+
+        $performanceRunId = Invoke-EcommercePipeline `
+            -PipelineName $PerformancePipelineName `
+            -Branch $branch `
+            -CommitSha $bootstrapCommitSha `
+            -PipelineParameters $pipelineParameters
+
+        $performanceRunUrl = "$azdoOrgUrl/e-commerce-app/_build/results?buildId=$performanceRunId"
+        Write-Host "Performance pipeline: $performanceRunUrl" -ForegroundColor Cyan
+
+        # All four jobs can run in one pipeline; allow for sequential job timeouts.
+        $performanceRun = Wait-EcommercePipeline `
+            -PipelineName $PerformancePipelineName `
+            -RunId $performanceRunId `
+            -TimeoutMinutes 90
+
+        if ($performanceRun.result -ne 'succeeded') {
+            throw "Performance pipeline run $performanceRunId completed with result: $($performanceRun.result)."
+        }
+
+        # Each selected job validates both reports and publishes its own artifact.
+        # Selected jobs are chained and cannot run after an unsuccessful dependency.
+        foreach ($testResult in $testResults) {
+            if ($requestedTests -contains $testResult.TestType) {
+                $testResult.Status = 'PASSED'
+            }
+        }
+    }
+    catch {
+        $performanceError = $_
+        Write-Warning "Infrastructure remains deployed. Performance testing did not complete successfully: $($_.Exception.Message)"
+
+        # Best-effort per-job diagnostics for unsuccessful/unknown pipeline runs.
+        # Do not guess outcomes from published artifacts: failed tests can publish reports.
+        if ($performanceRunId) {
+            try {
+                $timelineJson = & az devops invoke `
+                    --organization $azdoOrgUrl `
+                    --area build --resource timeline `
+                    --route-parameters "project=e-commerce-app" "buildId=$performanceRunId" `
+                    --http-method GET --api-version 7.1 -o json
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw 'Unable to retrieve the job timeline.'
+                }
+
+                $timeline = ($timelineJson -join "`n") | ConvertFrom-Json
+                foreach ($testResult in $testResults) {
+                    if ($requestedTests -notcontains $testResult.TestType) { continue }
+
+                    $jobName = "$($testResult.TestType.Substring(0,1).ToUpperInvariant())$($testResult.TestType.Substring(1))Test"
+                    $displayName = "k6 $($testResult.TestType) test"
+                    $job = $timeline.records |
+                        Where-Object {
+                            $_.type -eq 'Job' -and
+                            ($_.name -eq $displayName -or $_.name -eq $jobName -or $_.identifier -eq $jobName)
+                        } |
+                        Sort-Object attempt -Descending |
+                        Select-Object -First 1
+
+                    if ($job -and $job.state -eq 'completed') {
+                        $testResult.Status = switch ($job.result) {
+                            'succeeded' { 'PASSED' }
+                            'skipped'   { 'NOT RUN (dependency skipped or failed)' }
+                            'failed'    { 'NOT PASSED (job failed)' }
+                            'canceled'  { 'NOT PASSED (job canceled)' }
+                            default     { "NOT VERIFIED (job result: $($job.result))" }
+                        }
+                    }
+                }
+            }
+            catch {
+                Write-Warning "Individual job outcomes could not be retrieved. Inspect the pipeline run directly: $performanceRunUrl"
+            }
+        }
+    }
+}
+
+$executionTimer.Stop()
+$passedCount = @($testResults | Where-Object { $_.Status -eq 'PASSED' }).Count
+
+Write-Host "`n==============================================="
+Write-Host " E-Commerce v1.4.2 - Workflow Summary"
+Write-Host "==============================================="
+Write-Host 'Infrastructure and application : PASSED' -ForegroundColor Green
+Write-Host 'Grafana dashboard import       : VERIFIED (UID and four panels)' -ForegroundColor Green
+Write-Host "Performance test selection     : $($selection -join ', ')"
+
+if ($performanceRunUrl) {
+    Write-Host "Performance pipeline run       : $performanceRunUrl" -ForegroundColor Cyan
+}
+
+foreach ($testResult in $testResults) {
+    $performanceColor = if ($testResult.Status -eq 'PASSED') {
+        'Green'
+    }
+    elseif ($testResult.Status -eq 'NOT REQUESTED' -or $testResult.Status -like 'NOT RUN*') {
+        'Yellow'
+    }
+    else {
+        'Red'
+    }
+
+    $label = "k6 $($testResult.TestType) test"
+    Write-Host ("{0,-31}: {1}" -f $label, $testResult.Status) -ForegroundColor $performanceColor
+
+    if ($performanceRunUrl -and $requestedTests -contains $testResult.TestType) {
+        Write-Host "  Results artifact (if published): k6-$($testResult.TestType)-results"
+        if ($testResult.Status -eq 'PASSED') {
+            Write-Host "  Expected reports: $($testResult.TestType)-test-results.txt, $($testResult.TestType)-test-results.json"
+        }
+    }
+}
+
+Write-Host "Selected tests passed          : $passedCount/$($requestedTests.Count)"
+Write-Host "Expected files from passed runs: $($passedCount * 2)"
+Write-Host "Total elapsed time             : $($executionTimer.Elapsed.ToString('hh\:mm\:ss'))"
+Write-Host "==============================================="
+
+if ($performanceError) {
+    throw $performanceError
+}
+
+if ($requestedTests.Count -eq 0) {
+    Write-Host 'Deployment completed successfully; no performance tests were requested.' -ForegroundColor Green
+}
+else {
+    Write-Host 'End-to-end deployment and all selected performance tests completed successfully.' -ForegroundColor Green
+}

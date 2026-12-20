@@ -1,0 +1,86 @@
+# E-Commerce v1.4.2 - Performance Testing Pipeline
+# Automatic post-deployment or standalone execution against existing AKS.
+
+trigger: none
+pr: none
+
+parameters:
+  - name: runSmoke
+    displayName: 'Smoke test (select at least one of the four tests)'
+    type: boolean
+    default: false
+  - name: runLoad
+    displayName: 'Run load test'
+    type: boolean
+    default: false
+  - name: runStress
+    displayName: 'Run stress test'
+    type: boolean
+    default: false
+  - name: runSpike
+    displayName: 'Run spike test'
+    type: boolean
+    default: false
+
+pool:
+  name: ecommerce-linux-pool
+
+variables:
+  resourceGroup: 'e-commerce-app'
+  aksCluster: 'ecommerce-aks'
+  namespace: 'robot-shop'
+  k6Image: 'grafana/k6:2.4.0'
+
+jobs:
+  # Only selected jobs are expanded. An empty selection is not a valid job graph.
+  # Azure Pipelines validates the graph before scheduling any agent jobs.
+
+  - ${{ if eq(parameters.runSmoke, true) }}:
+    - template: templates/k6-test-job.yml
+      parameters:
+        jobName: SmokeTest
+        testType: smoke
+        dependsOn: []
+
+  - ${{ if eq(parameters.runLoad, true) }}:
+    - template: templates/k6-test-job.yml
+      parameters:
+        jobName: LoadTest
+        testType: load
+        ${{ if eq(parameters.runSmoke, true) }}:
+          dependsOn:
+            - SmokeTest
+        ${{ else }}:
+          dependsOn: []
+
+  - ${{ if eq(parameters.runStress, true) }}:
+    - template: templates/k6-test-job.yml
+      parameters:
+        jobName: StressTest
+        testType: stress
+        ${{ if eq(parameters.runLoad, true) }}:
+          dependsOn:
+            - LoadTest
+        ${{ elseif eq(parameters.runSmoke, true) }}:
+          dependsOn:
+            - SmokeTest
+        ${{ else }}:
+          dependsOn: []
+
+  - ${{ if eq(parameters.runSpike, true) }}:
+    - template: templates/k6-test-job.yml
+      parameters:
+        jobName: SpikeTest
+        testType: spike
+        ${{ if eq(parameters.runStress, true) }}:
+          dependsOn:
+            - StressTest
+        ${{ elseif eq(parameters.runLoad, true) }}:
+          dependsOn:
+            - LoadTest
+        ${{ elseif eq(parameters.runSmoke, true) }}:
+          dependsOn:
+            - SmokeTest
+        ${{ else }}:
+          dependsOn: []
+
