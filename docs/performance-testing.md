@@ -6,6 +6,7 @@
 - [Profiles and coverage](#profiles-and-coverage)
 - [Running tests](#running-tests)
 - [Results and interpretation](#results-and-interpretation)
+- [Observed results](#observed-results)
 - [Correlating with AKS metrics](#correlating-with-aks-metrics)
 - [Engineering decisions](#engineering-decisions)
 - [Validation status](#validation-status)
@@ -47,6 +48,23 @@ Each selected job publishes `k6-<type>-results` containing `<type>-test-results.
 - **HTTP request failure rate:** fraction of requests k6 classifies as failed. **Checks** measure the explicit response assertions; checks affect pass/fail here because a threshold is configured.
 - **VUs:** concurrent virtual users, not an exact count of real customers. **Throughput** is requests per second; interpret it alongside latency and failures.
 
+## Observed results
+
+The supplied k6 summaries recorded the following results for the shared HTTP journey. Values are rounded; p95 is measured in milliseconds. Each profile passed its configured HTTP failure, latency and check thresholds.
+
+| Profile | Peak VUs | HTTP requests | Requests/s | p95 (ms) | HTTP failures | Checks passed |
+|---|---:|---:|---:|---:|---:|---:|
+| Smoke | 1 | 120 | 3.96 | 3.35 | 0% | 210 / 210 |
+| Load | 20 | 10,652 | 50.55 | 4.26 | 0% | 18,641 / 18,641 |
+| Stress | 80 | 71,036 | 181.97 | 5.05 | 0% | 124,313 / 124,313 |
+| Spike | 80 | 15,980 | 83.83 | 20.05 | 0% | 27,965 / 27,965 |
+
+Smoke checks basic reachability with one virtual user. Load establishes a baseline at moderate concurrency. Stress increases concurrency in steps to observe how the service behaves under more demand. Spike changes concurrency quickly to reveal transient latency or errors and observe recovery. The spike summary had the highest p95 of these four reports, still below the 2,000 ms threshold.
+
+A check is one assertion, not one HTTP request; the journey makes four requests and seven assertions per iteration. The summaries show 100% of assertions passed and zero failed HTTP requests. The stress profile reached its configured ceiling without crossing a threshold; it did not identify the system's maximum capacity. Results depend on the test environment and load generator and should not be generalized to production.
+
+The deployment summaries in the [README](../README.md#validation-and-evidence) show the default no-test path and smoke/load selection (2/2 passed). The Azure DevOps job and artifact figures show the standalone four-profile run with four text/JSON artifact pairs. The deployment-integrated all-four selection also completed successfully during release validation; no separate screenshot was retained. The per-profile measurements above come from the saved k6 summaries.
+
 ## Correlating with AKS metrics
 
 Use the [workload dashboard](grafana/ecommerce-aks-workload-dashboard.json) in Azure Managed Grafana to inspect Ready Pods, CPU by pod, memory by pod and container restarts during the test window. Managed Prometheus supplies these Kubernetes metrics through Azure Monitor Workspace. k6 reports remain pipeline artifacts; there is no direct k6 ingestion into Grafana. Stable pods alone do not establish application capacity. See [observability notes](observability-notes.md) for the metrics and logging paths.
@@ -56,8 +74,8 @@ Use the [workload dashboard](grafana/ecommerce-aks-workload-dashboard.json) in A
 - Separate repeatable tests from provisioning so an existing deployment can be tested again without rebuilding the platform.
 - Use one parameterized run with sequential jobs to preserve individual results while keeping orchestration and failure status together.
 - Reuse the existing agent and a versioned container image to avoid installing k6 locally or adding a permanent testing service.
-- Keep the legacy [Locust generator](../load-gen/README.md) separate from the Azure workflow. Container Insights supplies centralized logging for this platform, so a separate Fluentd workflow is not required here. These choices reflect this platform's integration needs.
+- Integrate performance testing with the existing Azure DevOps delivery and observability architecture. The supported Azure testing path uses k6; application performance reports remain separate from Kubernetes workload telemetry.
 
 ## Validation status
 
-Individual profiles, standalone runs, multi-selection runs and Kubernetes workload monitoring were verified during implementation. An earlier deployment-integrated run also succeeded. Fresh validation of the revised single-run Mode A remains pending: verify the default deployment queues no performance run, then deploy with all four tests and confirm one run, four sequential jobs and eight result files. Review thresholds and the Grafana test window before guarded cleanup.
+The no-test, smoke/load and all-four deployment-integrated paths completed successfully during release validation. The standalone four-profile pipeline completed and published four artifacts; the saved summaries meet the configured thresholds. The workload dashboard displayed live metrics. Representative screenshots and the validation status of each path are consolidated in the [README](../README.md#validation-and-evidence).
