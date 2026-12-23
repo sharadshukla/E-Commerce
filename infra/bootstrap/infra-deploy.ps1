@@ -516,7 +516,7 @@ Write-Host 'Master pipeline completed successfully.' -ForegroundColor Green
 # an otherwise successful master pipeline deployment.
 
 Write-Host "`n===============================================" -ForegroundColor Green
-Write-Host " E-Commerce v1.4.2 - Application Deployed" -ForegroundColor Green
+Write-Host " E-Commerce v1.4.3 - Application Deployed" -ForegroundColor Green
 Write-Host "===============================================" -ForegroundColor Green
 
 Write-Host "`nApplication endpoint discovery:"
@@ -676,6 +676,83 @@ if (@($verifiedDashboard.panels).Count -ne 4 -or
 
 Write-Host "Grafana dashboard imported successfully: 4 panels verified (UID: $($dashboard.uid))." -ForegroundColor Green
 
+# Import the separate reliability dashboard using the existing Azure Monitor data source.
+# Only the workspace resource ID is resolved; no need to reserialize the dashboard JSON.
+$reliabilityDashboardPath = Join-Path $repoRoot `
+    'docs/grafana/ecommerce-aks-reliability-dashboard.json'
+
+if (-not (Test-Path -LiteralPath $reliabilityDashboardPath)) {
+    throw "Reliability dashboard export is missing: $reliabilityDashboardPath"
+}
+
+$workspaceIdOutput = & az monitor log-analytics workspace show `
+    --resource-group e-commerce-app --workspace-name law-ecommerce-aks `
+    --query id -o tsv
+$workspaceLookupExit = $LASTEXITCODE
+$workspaceResourceId = ($workspaceIdOutput -join '').Trim()
+if ($workspaceLookupExit -ne 0 -or
+    $workspaceResourceId -notmatch '^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.OperationalInsights/workspaces/[^/]+$') {
+    throw 'Could not resolve the Log Analytics workspace resource ID for the reliability dashboard.'
+}
+
+$reliabilityJson = Get-Content -LiteralPath $reliabilityDashboardPath -Raw -Encoding UTF8
+$workspaceToken = '__LOG_ANALYTICS_RESOURCE_ID__'
+if (-not $reliabilityJson.Contains($workspaceToken)) {
+    throw 'Reliability dashboard export is missing the workspace resource ID placeholder.'
+}
+$resolvedReliabilityJson = $reliabilityJson.Replace($workspaceToken, $workspaceResourceId)
+$reliabilityDashboard = $resolvedReliabilityJson | ConvertFrom-Json
+if ($reliabilityDashboard.uid -ne 'ecommerce-aks-reliability' -or
+    @($reliabilityDashboard.panels).Count -ne 8) {
+    throw 'Reliability dashboard export must contain eight panels and the expected stable UID.'
+}
+foreach ($panel in $reliabilityDashboard.panels) {
+    if ($panel.datasource.uid -ne 'azure-monitor-oob' -or
+        @($panel.targets).Count -ne 1 -or
+        $panel.targets[0].datasource.uid -ne 'azure-monitor-oob' -or
+        $panel.targets[0].queryType -ne 'Azure Log Analytics' -or
+        @($panel.targets[0].azureLogAnalytics.resources).Count -ne 1 -or
+        $panel.targets[0].azureLogAnalytics.resources[0] -ne $workspaceResourceId) {
+        throw "Invalid Azure Monitor query configuration for reliability panel: $($panel.title)"
+    }
+}
+
+$reliabilityTempPath = Join-Path ([System.IO.Path]::GetTempPath()) `
+    "ecommerce-reliability-$([guid]::NewGuid().ToString('N')).json"
+
+try {
+    [System.IO.File]::WriteAllText($reliabilityTempPath, $resolvedReliabilityJson, [System.Text.UTF8Encoding]::new($false))
+    Write-Host 'Importing the eight-panel Grafana reliability dashboard...'
+    & az grafana dashboard import `
+        --resource-group e-commerce-app --name grafana-ecommerce-aks `
+        --definition $reliabilityTempPath --overwrite true -o json
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Grafana reliability dashboard import failed.'
+    }
+
+    $reliabilityImportedJson = & az grafana dashboard show `
+        --resource-group e-commerce-app --name grafana-ecommerce-aks `
+        --dashboard $reliabilityDashboard.uid -o json
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Grafana reliability dashboard import could not be verified.'
+    }
+
+    $reliabilityImported = ($reliabilityImportedJson -join "`n") | ConvertFrom-Json
+    $verifiedReliability = if ($reliabilityImported.dashboard) {
+        $reliabilityImported.dashboard
+    } else {
+        $reliabilityImported
+    }
+    if ($verifiedReliability.uid -ne $reliabilityDashboard.uid -or
+        @($verifiedReliability.panels).Count -ne 8) {
+        throw 'Imported reliability dashboard UID or panel count does not match the source-controlled export.'
+    }
+    Write-Host "Grafana reliability dashboard imported successfully: 8 panels verified (UID: $($reliabilityDashboard.uid))." -ForegroundColor Green
+}
+finally {
+    Remove-Item -LiteralPath $reliabilityTempPath -Force -ErrorAction SilentlyContinue
+}
+
 # Mode A - Optional performance validation after deployment and Grafana import.
 # Mode B remains available directly in Azure DevOps against existing infrastructure.
 $performanceError = $null
@@ -798,10 +875,11 @@ $executionTimer.Stop()
 $passedCount = @($testResults | Where-Object { $_.Status -eq 'PASSED' }).Count
 
 Write-Host "`n==============================================="
-Write-Host " E-Commerce v1.4.2 - Workflow Summary"
+Write-Host " E-Commerce v1.4.3 - Workflow Summary"
 Write-Host "==============================================="
 Write-Host 'Infrastructure and application : PASSED' -ForegroundColor Green
-Write-Host 'Grafana dashboard import       : VERIFIED (UID and four panels)' -ForegroundColor Green
+Write-Host 'Grafana workload dashboard    : VERIFIED (UID and 4 panels)' -ForegroundColor Green
+Write-Host 'Grafana reliability dashboard : VERIFIED (UID and 8 panels)' -ForegroundColor Green
 Write-Host "Performance test selection     : $($selection -join ', ')"
 
 if ($performanceRunUrl) {

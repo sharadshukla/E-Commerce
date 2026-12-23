@@ -1,0 +1,789 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "links": [],
+  "preload": false,
+  "schemaVersion": 42,
+  "templating": {
+    "list": []
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "weekStart": "",
+  "uid": "ecommerce-aks-reliability",
+  "title": "E-Commerce AKS - Service Reliability",
+  "version": 1,
+  "tags": [
+    "e-commerce",
+    "aks",
+    "reliability",
+    "sre"
+  ],
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "refresh": "",
+  "panels": [
+    {
+      "id": 1,
+      "title": "API HTTP success rate",
+      "type": "stat",
+      "description": "Target: 99.9%. Gateway-observed API requests only; 2xx/3xx good, 5xx/429/499 bad, others excluded. No eligible requests = no data.",
+      "datasource": {
+        "type": "grafana-azure-monitor-datasource",
+        "uid": "azure-monitor-oob"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 8,
+        "h": 5
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 3,
+          "noValue": "No data",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 99.9
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "textMode": "value",
+        "wideLayout": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-azure-monitor-datasource",
+            "uid": "azure-monitor-oob"
+          },
+          "queryType": "Azure Log Analytics",
+          "azureLogAnalytics": {
+            "resources": [
+              "__LOG_ANALYTICS_RESOURCE_ID__"
+            ],
+            "query": "let Requests = ContainerLogV2\n| where $__timeFilter(TimeGenerated)\n| where PodNamespace == \"robot-shop\" and PodName startswith \"web-\"\n| extend Entry = parse_json(tostring(LogMessage))\n| where tostring(Entry.event) == \"gateway_http\"\n| extend Service = tostring(Entry.service),\n         Status = coalesce(toint(Entry.status), 0),\n         DurationMs = todouble(Entry.request_time) * 1000.0\n| where Service in (\"catalogue\", \"user\", \"cart\", \"shipping\", \"payment\", \"ratings\")\n| extend IsSuccess = Status between (200 .. 399),\n         IsFailure = Status between (500 .. 599) or Status in (429, 499)\n| extend HasLatency = IsSuccess and isnotnull(DurationMs) and DurationMs >= 0.0;\nRequests\n| summarize ObservedRequests = count(),\n    SuccessfulRequests = countif(IsSuccess),\n    FailedRequests = countif(IsFailure),\n    LatencySamples = countif(HasLatency),\n    FastRequests = countif(HasLatency and DurationMs <= 500.0),\n    P95Ms = percentile(iff(HasLatency, DurationMs, real(null)), 95)\n| extend EligibleRequests = SuccessfulRequests + FailedRequests,\n         ExcludedRequests = ObservedRequests - SuccessfulRequests - FailedRequests,\n         MissingLatencySamples = SuccessfulRequests - LatencySamples\n| extend SuccessRatePct = iff(EligibleRequests > 0, 100.0 * SuccessfulRequests / EligibleRequests, real(null)),\n         LatencyCompliancePct = iff(SuccessfulRequests > 0 and MissingLatencySamples == 0, 100.0 * FastRequests / SuccessfulRequests, real(null)),\n         ErrorBudgetConsumedPct = iff(EligibleRequests > 0, 100.0 * FailedRequests / (EligibleRequests * 0.001), real(null))\n| extend ErrorBudgetRemainingPct = 100.0 - ErrorBudgetConsumedPct,\n         LatencyBudgetConsumedPct = iff(SuccessfulRequests > 0 and MissingLatencySamples == 0, 100.0 * (SuccessfulRequests - FastRequests) / (SuccessfulRequests * 0.05), real(null))\n| project SuccessRatePct",
+            "resultFormat": "table",
+            "dashboardTime": true,
+            "timeColumn": "TimeGenerated",
+            "basicLogsQuery": false
+          }
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Latency compliance (≤ 500 ms)",
+      "type": "stat",
+      "description": "Target: 95% of successful API requests completed within 500 ms. No data if there are no successes or any successful request lacks a valid duration.",
+      "datasource": {
+        "type": "grafana-azure-monitor-datasource",
+        "uid": "azure-monitor-oob"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 0,
+        "w": 8,
+        "h": 5
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 2,
+          "noValue": "No data",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 95
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "textMode": "value",
+        "wideLayout": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-azure-monitor-datasource",
+            "uid": "azure-monitor-oob"
+          },
+          "queryType": "Azure Log Analytics",
+          "azureLogAnalytics": {
+            "resources": [
+              "__LOG_ANALYTICS_RESOURCE_ID__"
+            ],
+            "query": "let Requests = ContainerLogV2\n| where $__timeFilter(TimeGenerated)\n| where PodNamespace == \"robot-shop\" and PodName startswith \"web-\"\n| extend Entry = parse_json(tostring(LogMessage))\n| where tostring(Entry.event) == \"gateway_http\"\n| extend Service = tostring(Entry.service),\n         Status = coalesce(toint(Entry.status), 0),\n         DurationMs = todouble(Entry.request_time) * 1000.0\n| where Service in (\"catalogue\", \"user\", \"cart\", \"shipping\", \"payment\", \"ratings\")\n| extend IsSuccess = Status between (200 .. 399),\n         IsFailure = Status between (500 .. 599) or Status in (429, 499)\n| extend HasLatency = IsSuccess and isnotnull(DurationMs) and DurationMs >= 0.0;\nRequests\n| summarize ObservedRequests = count(),\n    SuccessfulRequests = countif(IsSuccess),\n    FailedRequests = countif(IsFailure),\n    LatencySamples = countif(HasLatency),\n    FastRequests = countif(HasLatency and DurationMs <= 500.0),\n    P95Ms = percentile(iff(HasLatency, DurationMs, real(null)), 95)\n| extend EligibleRequests = SuccessfulRequests + FailedRequests,\n         ExcludedRequests = ObservedRequests - SuccessfulRequests - FailedRequests,\n         MissingLatencySamples = SuccessfulRequests - LatencySamples\n| extend SuccessRatePct = iff(EligibleRequests > 0, 100.0 * SuccessfulRequests / EligibleRequests, real(null)),\n         LatencyCompliancePct = iff(SuccessfulRequests > 0 and MissingLatencySamples == 0, 100.0 * FastRequests / SuccessfulRequests, real(null)),\n         ErrorBudgetConsumedPct = iff(EligibleRequests > 0, 100.0 * FailedRequests / (EligibleRequests * 0.001), real(null))\n| extend ErrorBudgetRemainingPct = 100.0 - ErrorBudgetConsumedPct,\n         LatencyBudgetConsumedPct = iff(SuccessfulRequests > 0 and MissingLatencySamples == 0, 100.0 * (SuccessfulRequests - FastRequests) / (SuccessfulRequests * 0.05), real(null))\n| project LatencyCompliancePct",
+            "resultFormat": "table",
+            "dashboardTime": true,
+            "timeColumn": "TimeGenerated",
+            "basicLogsQuery": false
+          }
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "P95 successful request duration",
+      "type": "stat",
+      "description": "Approximate P95 NGINX request duration for successful API requests with valid timings; not end-to-end client latency.",
+      "datasource": {
+        "type": "grafana-azure-monitor-datasource",
+        "uid": "azure-monitor-oob"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 8,
+        "h": 5
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 1,
+          "noValue": "No data",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "textMode": "value",
+        "wideLayout": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-azure-monitor-datasource",
+            "uid": "azure-monitor-oob"
+          },
+          "queryType": "Azure Log Analytics",
+          "azureLogAnalytics": {
+            "resources": [
+              "__LOG_ANALYTICS_RESOURCE_ID__"
+            ],
+            "query": "let Requests = ContainerLogV2\n| where $__timeFilter(TimeGenerated)\n| where PodNamespace == \"robot-shop\" and PodName startswith \"web-\"\n| extend Entry = parse_json(tostring(LogMessage))\n| where tostring(Entry.event) == \"gateway_http\"\n| extend Service = tostring(Entry.service),\n         Status = coalesce(toint(Entry.status), 0),\n         DurationMs = todouble(Entry.request_time) * 1000.0\n| where Service in (\"catalogue\", \"user\", \"cart\", \"shipping\", \"payment\", \"ratings\")\n| extend IsSuccess = Status between (200 .. 399),\n         IsFailure = Status between (500 .. 599) or Status in (429, 499)\n| extend HasLatency = IsSuccess and isnotnull(DurationMs) and DurationMs >= 0.0;\nRequests\n| summarize ObservedRequests = count(),\n    SuccessfulRequests = countif(IsSuccess),\n    FailedRequests = countif(IsFailure),\n    LatencySamples = countif(HasLatency),\n    FastRequests = countif(HasLatency and DurationMs <= 500.0),\n    P95Ms = percentile(iff(HasLatency, DurationMs, real(null)), 95)\n| extend EligibleRequests = SuccessfulRequests + FailedRequests,\n         ExcludedRequests = ObservedRequests - SuccessfulRequests - FailedRequests,\n         MissingLatencySamples = SuccessfulRequests - LatencySamples\n| extend SuccessRatePct = iff(EligibleRequests > 0, 100.0 * SuccessfulRequests / EligibleRequests, real(null)),\n         LatencyCompliancePct = iff(SuccessfulRequests > 0 and MissingLatencySamples == 0, 100.0 * FastRequests / SuccessfulRequests, real(null)),\n         ErrorBudgetConsumedPct = iff(EligibleRequests > 0, 100.0 * FailedRequests / (EligibleRequests * 0.001), real(null))\n| extend ErrorBudgetRemainingPct = 100.0 - ErrorBudgetConsumedPct,\n         LatencyBudgetConsumedPct = iff(SuccessfulRequests > 0 and MissingLatencySamples == 0, 100.0 * (SuccessfulRequests - FastRequests) / (SuccessfulRequests * 0.05), real(null))\n| project P95Ms",
+            "resultFormat": "table",
+            "dashboardTime": true,
+            "timeColumn": "TimeGenerated",
+            "basicLogsQuery": false
+          }
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Recorded eligible requests",
+      "type": "stat",
+      "description": "Number of observed successful plus failed API requests; zero means no eligible records, not confirmed absence of traffic.",
+      "datasource": {
+        "type": "grafana-azure-monitor-datasource",
+        "uid": "azure-monitor-oob"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 6,
+        "h": 5
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "noValue": "No data",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "textMode": "value",
+        "wideLayout": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-azure-monitor-datasource",
+            "uid": "azure-monitor-oob"
+          },
+          "queryType": "Azure Log Analytics",
+          "azureLogAnalytics": {
+            "resources": [
+              "__LOG_ANALYTICS_RESOURCE_ID__"
+            ],
+            "query": "let Requests = ContainerLogV2\n| where $__timeFilter(TimeGenerated)\n| where PodNamespace == \"robot-shop\" and PodName startswith \"web-\"\n| extend Entry = parse_json(tostring(LogMessage))\n| where tostring(Entry.event) == \"gateway_http\"\n| extend Service = tostring(Entry.service),\n         Status = coalesce(toint(Entry.status), 0),\n         DurationMs = todouble(Entry.request_time) * 1000.0\n| where Service in (\"catalogue\", \"user\", \"cart\", \"shipping\", \"payment\", \"ratings\")\n| extend IsSuccess = Status between (200 .. 399),\n         IsFailure = Status between (500 .. 599) or Status in (429, 499)\n| extend HasLatency = IsSuccess and isnotnull(DurationMs) and DurationMs >= 0.0;\nRequests\n| summarize ObservedRequests = count(),\n    SuccessfulRequests = countif(IsSuccess),\n    FailedRequests = countif(IsFailure),\n    LatencySamples = countif(HasLatency),\n    FastRequests = countif(HasLatency and DurationMs <= 500.0),\n    P95Ms = percentile(iff(HasLatency, DurationMs, real(null)), 95)\n| extend EligibleRequests = SuccessfulRequests + FailedRequests,\n         ExcludedRequests = ObservedRequests - SuccessfulRequests - FailedRequests,\n         MissingLatencySamples = SuccessfulRequests - LatencySamples\n| extend SuccessRatePct = iff(EligibleRequests > 0, 100.0 * SuccessfulRequests / EligibleRequests, real(null)),\n         LatencyCompliancePct = iff(SuccessfulRequests > 0 and MissingLatencySamples == 0, 100.0 * FastRequests / SuccessfulRequests, real(null)),\n         ErrorBudgetConsumedPct = iff(EligibleRequests > 0, 100.0 * FailedRequests / (EligibleRequests * 0.001), real(null))\n| extend ErrorBudgetRemainingPct = 100.0 - ErrorBudgetConsumedPct,\n         LatencyBudgetConsumedPct = iff(SuccessfulRequests > 0 and MissingLatencySamples == 0, 100.0 * (SuccessfulRequests - FastRequests) / (SuccessfulRequests * 0.05), real(null))\n| project EligibleRequests",
+            "resultFormat": "table",
+            "dashboardTime": true,
+            "timeColumn": "TimeGenerated",
+            "basicLogsQuery": false
+          }
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Recorded failed requests",
+      "type": "stat",
+      "description": "Recorded 5xx, 429 and 499 API responses. Zero can mean no data; consult eligible requests.",
+      "datasource": {
+        "type": "grafana-azure-monitor-datasource",
+        "uid": "azure-monitor-oob"
+      },
+      "gridPos": {
+        "x": 6,
+        "y": 5,
+        "w": 6,
+        "h": 5
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "noValue": "No data",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "textMode": "value",
+        "wideLayout": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-azure-monitor-datasource",
+            "uid": "azure-monitor-oob"
+          },
+          "queryType": "Azure Log Analytics",
+          "azureLogAnalytics": {
+            "resources": [
+              "__LOG_ANALYTICS_RESOURCE_ID__"
+            ],
+            "query": "let Requests = ContainerLogV2\n| where $__timeFilter(TimeGenerated)\n| where PodNamespace == \"robot-shop\" and PodName startswith \"web-\"\n| extend Entry = parse_json(tostring(LogMessage))\n| where tostring(Entry.event) == \"gateway_http\"\n| extend Service = tostring(Entry.service),\n         Status = coalesce(toint(Entry.status), 0),\n         DurationMs = todouble(Entry.request_time) * 1000.0\n| where Service in (\"catalogue\", \"user\", \"cart\", \"shipping\", \"payment\", \"ratings\")\n| extend IsSuccess = Status between (200 .. 399),\n         IsFailure = Status between (500 .. 599) or Status in (429, 499)\n| extend HasLatency = IsSuccess and isnotnull(DurationMs) and DurationMs >= 0.0;\nRequests\n| summarize ObservedRequests = count(),\n    SuccessfulRequests = countif(IsSuccess),\n    FailedRequests = countif(IsFailure),\n    LatencySamples = countif(HasLatency),\n    FastRequests = countif(HasLatency and DurationMs <= 500.0),\n    P95Ms = percentile(iff(HasLatency, DurationMs, real(null)), 95)\n| extend EligibleRequests = SuccessfulRequests + FailedRequests,\n         ExcludedRequests = ObservedRequests - SuccessfulRequests - FailedRequests,\n         MissingLatencySamples = SuccessfulRequests - LatencySamples\n| extend SuccessRatePct = iff(EligibleRequests > 0, 100.0 * SuccessfulRequests / EligibleRequests, real(null)),\n         LatencyCompliancePct = iff(SuccessfulRequests > 0 and MissingLatencySamples == 0, 100.0 * FastRequests / SuccessfulRequests, real(null)),\n         ErrorBudgetConsumedPct = iff(EligibleRequests > 0, 100.0 * FailedRequests / (EligibleRequests * 0.001), real(null))\n| extend ErrorBudgetRemainingPct = 100.0 - ErrorBudgetConsumedPct,\n         LatencyBudgetConsumedPct = iff(SuccessfulRequests > 0 and MissingLatencySamples == 0, 100.0 * (SuccessfulRequests - FastRequests) / (SuccessfulRequests * 0.05), real(null))\n| project FailedRequests",
+            "resultFormat": "table",
+            "dashboardTime": true,
+            "timeColumn": "TimeGenerated",
+            "basicLogsQuery": false
+          }
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "HTTP error budget consumed",
+      "type": "stat",
+      "description": "Failed eligible requests divided by 0.1% of eligible requests in the selected range. Can exceed 100%; no eligible requests = no data.",
+      "datasource": {
+        "type": "grafana-azure-monitor-datasource",
+        "uid": "azure-monitor-oob"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 5,
+        "w": 6,
+        "h": 5
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 1,
+          "noValue": "No data",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 100
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "textMode": "value",
+        "wideLayout": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-azure-monitor-datasource",
+            "uid": "azure-monitor-oob"
+          },
+          "queryType": "Azure Log Analytics",
+          "azureLogAnalytics": {
+            "resources": [
+              "__LOG_ANALYTICS_RESOURCE_ID__"
+            ],
+            "query": "let Requests = ContainerLogV2\n| where $__timeFilter(TimeGenerated)\n| where PodNamespace == \"robot-shop\" and PodName startswith \"web-\"\n| extend Entry = parse_json(tostring(LogMessage))\n| where tostring(Entry.event) == \"gateway_http\"\n| extend Service = tostring(Entry.service),\n         Status = coalesce(toint(Entry.status), 0),\n         DurationMs = todouble(Entry.request_time) * 1000.0\n| where Service in (\"catalogue\", \"user\", \"cart\", \"shipping\", \"payment\", \"ratings\")\n| extend IsSuccess = Status between (200 .. 399),\n         IsFailure = Status between (500 .. 599) or Status in (429, 499)\n| extend HasLatency = IsSuccess and isnotnull(DurationMs) and DurationMs >= 0.0;\nRequests\n| summarize ObservedRequests = count(),\n    SuccessfulRequests = countif(IsSuccess),\n    FailedRequests = countif(IsFailure),\n    LatencySamples = countif(HasLatency),\n    FastRequests = countif(HasLatency and DurationMs <= 500.0),\n    P95Ms = percentile(iff(HasLatency, DurationMs, real(null)), 95)\n| extend EligibleRequests = SuccessfulRequests + FailedRequests,\n         ExcludedRequests = ObservedRequests - SuccessfulRequests - FailedRequests,\n         MissingLatencySamples = SuccessfulRequests - LatencySamples\n| extend SuccessRatePct = iff(EligibleRequests > 0, 100.0 * SuccessfulRequests / EligibleRequests, real(null)),\n         LatencyCompliancePct = iff(SuccessfulRequests > 0 and MissingLatencySamples == 0, 100.0 * FastRequests / SuccessfulRequests, real(null)),\n         ErrorBudgetConsumedPct = iff(EligibleRequests > 0, 100.0 * FailedRequests / (EligibleRequests * 0.001), real(null))\n| extend ErrorBudgetRemainingPct = 100.0 - ErrorBudgetConsumedPct,\n         LatencyBudgetConsumedPct = iff(SuccessfulRequests > 0 and MissingLatencySamples == 0, 100.0 * (SuccessfulRequests - FastRequests) / (SuccessfulRequests * 0.05), real(null))\n| project ErrorBudgetConsumedPct",
+            "resultFormat": "table",
+            "dashboardTime": true,
+            "timeColumn": "TimeGenerated",
+            "basicLogsQuery": false
+          }
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "HTTP error budget remaining",
+      "type": "stat",
+      "description": "100% minus consumed budget. Negative values indicate an exceeded budget.",
+      "datasource": {
+        "type": "grafana-azure-monitor-datasource",
+        "uid": "azure-monitor-oob"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 5,
+        "w": 6,
+        "h": 5
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 1,
+          "noValue": "No data",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 0
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "textMode": "value",
+        "wideLayout": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-azure-monitor-datasource",
+            "uid": "azure-monitor-oob"
+          },
+          "queryType": "Azure Log Analytics",
+          "azureLogAnalytics": {
+            "resources": [
+              "__LOG_ANALYTICS_RESOURCE_ID__"
+            ],
+            "query": "let Requests = ContainerLogV2\n| where $__timeFilter(TimeGenerated)\n| where PodNamespace == \"robot-shop\" and PodName startswith \"web-\"\n| extend Entry = parse_json(tostring(LogMessage))\n| where tostring(Entry.event) == \"gateway_http\"\n| extend Service = tostring(Entry.service),\n         Status = coalesce(toint(Entry.status), 0),\n         DurationMs = todouble(Entry.request_time) * 1000.0\n| where Service in (\"catalogue\", \"user\", \"cart\", \"shipping\", \"payment\", \"ratings\")\n| extend IsSuccess = Status between (200 .. 399),\n         IsFailure = Status between (500 .. 599) or Status in (429, 499)\n| extend HasLatency = IsSuccess and isnotnull(DurationMs) and DurationMs >= 0.0;\nRequests\n| summarize ObservedRequests = count(),\n    SuccessfulRequests = countif(IsSuccess),\n    FailedRequests = countif(IsFailure),\n    LatencySamples = countif(HasLatency),\n    FastRequests = countif(HasLatency and DurationMs <= 500.0),\n    P95Ms = percentile(iff(HasLatency, DurationMs, real(null)), 95)\n| extend EligibleRequests = SuccessfulRequests + FailedRequests,\n         ExcludedRequests = ObservedRequests - SuccessfulRequests - FailedRequests,\n         MissingLatencySamples = SuccessfulRequests - LatencySamples\n| extend SuccessRatePct = iff(EligibleRequests > 0, 100.0 * SuccessfulRequests / EligibleRequests, real(null)),\n         LatencyCompliancePct = iff(SuccessfulRequests > 0 and MissingLatencySamples == 0, 100.0 * FastRequests / SuccessfulRequests, real(null)),\n         ErrorBudgetConsumedPct = iff(EligibleRequests > 0, 100.0 * FailedRequests / (EligibleRequests * 0.001), real(null))\n| extend ErrorBudgetRemainingPct = 100.0 - ErrorBudgetConsumedPct,\n         LatencyBudgetConsumedPct = iff(SuccessfulRequests > 0 and MissingLatencySamples == 0, 100.0 * (SuccessfulRequests - FastRequests) / (SuccessfulRequests * 0.05), real(null))\n| project ErrorBudgetRemainingPct",
+            "resultFormat": "table",
+            "dashboardTime": true,
+            "timeColumn": "TimeGenerated",
+            "basicLogsQuery": false
+          }
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "API reliability by gateway route",
+      "type": "table",
+      "description": "Six configured service routes. No traffic is not 100% reliability. SLO status is for the selected dashboard range, not a production SLA. Excluded requests include other 4xx and invalid statuses. Latency SLO uses successful requests only; missing timings suppress compliance and latency budget.",
+      "datasource": {
+        "type": "grafana-azure-monitor-datasource",
+        "uid": "azure-monitor-oob"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 10,
+        "w": 24,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No data",
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "SuccessRatePct"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 3
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "ErrorBudgetConsumedPct"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "LatencyCompliancePct"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "LatencyBudgetConsumedPct"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P95Ms"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "SLOStatus"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "Met": {
+                        "text": "Met",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "Breached": {
+                        "text": "Breached",
+                        "color": "red",
+                        "index": 1
+                      },
+                      "No data": {
+                        "text": "No data",
+                        "color": "gray",
+                        "index": 2
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "LatencySLOStatus"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "Met": {
+                        "text": "Met",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "Breached": {
+                        "text": "Breached",
+                        "color": "red",
+                        "index": 1
+                      },
+                      "No data": {
+                        "text": "No data",
+                        "color": "gray",
+                        "index": 2
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        },
+        "sortBy": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-azure-monitor-datasource",
+            "uid": "azure-monitor-oob"
+          },
+          "queryType": "Azure Log Analytics",
+          "azureLogAnalytics": {
+            "resources": [
+              "__LOG_ANALYTICS_RESOURCE_ID__"
+            ],
+            "query": "let Requests = ContainerLogV2\n| where $__timeFilter(TimeGenerated)\n| where PodNamespace == \"robot-shop\" and PodName startswith \"web-\"\n| extend Entry = parse_json(tostring(LogMessage))\n| where tostring(Entry.event) == \"gateway_http\"\n| extend Service = tostring(Entry.service),\n         Status = coalesce(toint(Entry.status), 0),\n         DurationMs = todouble(Entry.request_time) * 1000.0\n| where Service in (\"catalogue\", \"user\", \"cart\", \"shipping\", \"payment\", \"ratings\")\n| extend IsSuccess = Status between (200 .. 399),\n         IsFailure = Status between (500 .. 599) or Status in (429, 499)\n| extend HasLatency = IsSuccess and isnotnull(DurationMs) and DurationMs >= 0.0;\nlet PerService = Requests\n| summarize ObservedRequests = count(),\n    SuccessfulRequests = countif(IsSuccess),\n    FailedRequests = countif(IsFailure),\n    LatencySamples = countif(HasLatency),\n    FastRequests = countif(HasLatency and DurationMs <= 500.0),\n    P95Ms = percentile(iff(HasLatency, DurationMs, real(null)), 95) by Service;\ndatatable(Service:string)[\"catalogue\", \"user\", \"cart\", \"shipping\", \"payment\", \"ratings\"]\n| join kind=leftouter PerService on Service\n| project Service,\n          ObservedRequests = coalesce(ObservedRequests, 0),\n          SuccessfulRequests = coalesce(SuccessfulRequests, 0),\n          FailedRequests = coalesce(FailedRequests, 0),\n          LatencySamples = coalesce(LatencySamples, 0),\n          FastRequests = coalesce(FastRequests, 0),\n          P95Ms\n\n| extend EligibleRequests = SuccessfulRequests + FailedRequests,\n         ExcludedRequests = ObservedRequests - SuccessfulRequests - FailedRequests,\n         MissingLatencySamples = SuccessfulRequests - LatencySamples\n| extend SuccessRatePct = iff(EligibleRequests > 0, 100.0 * SuccessfulRequests / EligibleRequests, real(null)),\n         LatencyCompliancePct = iff(SuccessfulRequests > 0 and MissingLatencySamples == 0, 100.0 * FastRequests / SuccessfulRequests, real(null)),\n         ErrorBudgetConsumedPct = iff(EligibleRequests > 0, 100.0 * FailedRequests / (EligibleRequests * 0.001), real(null))\n| extend ErrorBudgetRemainingPct = 100.0 - ErrorBudgetConsumedPct,\n         LatencyBudgetConsumedPct = iff(SuccessfulRequests > 0 and MissingLatencySamples == 0, 100.0 * (SuccessfulRequests - FastRequests) / (SuccessfulRequests * 0.05), real(null))\n| extend SLOStatus = case(EligibleRequests == 0, \"No data\", SuccessRatePct >= 99.9, \"Met\", \"Breached\"),\n         LatencySLOStatus = case(isnull(LatencyCompliancePct), \"No data\", LatencyCompliancePct >= 95.0, \"Met\", \"Breached\")\n| project Service, EligibleRequests, FailedRequests, ExcludedRequests, SuccessRatePct, SLOStatus, ErrorBudgetConsumedPct, LatencyCompliancePct, LatencySLOStatus, LatencyBudgetConsumedPct, MissingLatencySamples, P95Ms\n| order by Service asc",
+            "resultFormat": "table",
+            "dashboardTime": true,
+            "timeColumn": "TimeGenerated",
+            "basicLogsQuery": false
+          }
+        }
+      ]
+    }
+  ]
+}

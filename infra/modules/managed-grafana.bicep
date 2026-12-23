@@ -12,12 +12,20 @@ param metricsWorkspaceName string
 @description('Dedicated Azure Monitor workspace resource ID')
 param metricsWorkspaceId string
 
+@description('Dedicated Log Analytics workspace name')
+param logAnalyticsWorkspaceName string
+
 @description('Object ID of the persistent Microsoft Entra security group for Grafana administrators')
 param grafanaAdminGroupObjectId string
 
 // The workspace is created separately by the metrics workspace module.
 resource metricsWorkspace 'Microsoft.Monitor/accounts@2023-04-03' existing = {
   name: metricsWorkspaceName
+}
+
+// Reference the existing (law-ecommerce-aks) Log Analytics workspace.
+resource logAnalyticsWorkspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' existing = {
+  name: logAnalyticsWorkspaceName
 }
 
 resource grafana 'Microsoft.Dashboard/grafana@2025-08-01' = {
@@ -59,6 +67,20 @@ resource grafanaMetricsReader 'Microsoft.Authorization/roleAssignments@2022-04-0
     roleDefinitionId: subscriptionResourceId(
       'Microsoft.Authorization/roleDefinitions',
       'b0d8363b-8ddd-447d-831f-62ca05bff136'
+    )
+    principalId: grafana.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// Grant Grafana read access to the existing (law-ecommerce-aks) Log Analytics workspace.
+resource grafanaLogsReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(logAnalyticsWorkspace.id, grafana.id, 'LogAnalyticsReader')
+  scope: logAnalyticsWorkspace
+  properties: {
+    roleDefinitionId: subscriptionResourceId(
+      'Microsoft.Authorization/roleDefinitions',
+      '73c42c96-874c-492b-b04d-ab87d138a893'
     )
     principalId: grafana.identity.principalId
     principalType: 'ServicePrincipal'
