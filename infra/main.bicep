@@ -129,7 +129,11 @@ module managedGrafana './modules/managed-grafana.bicep' = if (deployAks && deplo
     metricsWorkspaceName: metricsWorkspaceName
     metricsWorkspaceId: metricsWorkspace!.outputs.workspaceId
     grafanaAdminGroupObjectId: grafanaAdminGroupObjectId
+    logAnalyticsWorkspaceName: logAnalyticsWorkspaceName
   }
+  dependsOn: [
+    logAnalytics
+  ]
 }
 
 output managedGrafanaId string? = (deployAks && deployMetricsWorkspace)

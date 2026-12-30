@@ -7,6 +7,7 @@ param location string = resourceGroup().location
 param workspaceId string
 
 @description('Email recipient for monitoring alerts')
+@secure()
 param alertEmail string
 
 resource actionGroup 'Microsoft.Insights/actionGroups@2023-01-01' = {

@@ -2,6 +2,29 @@
 opentracing_load_tracer /usr/local/lib/libinstana_sensor.so /etc/instana-config.json;
 opentracing_propagate_context;
 
+# Classify HTTP requests by application service.
+map $request_uri $sli_service {
+    default                  web;
+    ~^/api/catalogue/         catalogue;
+    ~^/api/user/              user;
+    ~^/api/cart/              cart;
+    ~^/api/shipping/          shipping;
+    ~^/api/payment/           payment;
+    ~^/api/ratings/           ratings;
+}
+
+# Structured HTTP telemetry for service reliability engineering.
+log_format ecommerce_sli escape=json
+    '{'
+        '"event":"gateway_http",'
+        '"timestamp":"$time_iso8601",'
+        '"service":"$sli_service",'
+        '"method":"$request_method",'
+        '"status":"$status",'
+        '"request_time":"$request_time",'
+        '"upstream_response_time":"$upstream_response_time"'
+    '}';
+
 server {
     listen       8080;
     server_name  localhost;
@@ -9,7 +32,7 @@ server {
     proxy_http_version 1.1;
 
     #charset koi8-r;
-    #access_log  /var/log/nginx/host.access.log  main;
+    access_log /dev/stdout ecommerce_sli;
     #error_log /dev/stdout debug;
     #rewrite_log on;
 
