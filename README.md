@@ -15,21 +15,33 @@ See [business value and platform evolution](docs/business-value.md) for the orga
 ## Contents
 
 - [Project evolution](#project-evolution)
-- [Business value](docs/business-value.md)
 - [v1.4.3 capabilities](#v143-capabilities)
 - [Service reliability at a glance](#service-reliability-at-a-glance)
 - [Performance testing](#performance-testing)
+  - [Architecture](#architecture)
+  - [Choose a testing mode](#choose-a-testing-mode)
+  - [Profiles and results](#profiles-and-results)
 - [Architecture and workflow](#architecture-and-workflow)
+  - [Overall platform architecture](#overall-platform-architecture)
+  - [Deployment workflow](#deployment-workflow)
+  - [Metrics and logging paths](#metrics-and-logging-paths)
 - [Identity and access decisions](#identity-and-access-decisions)
 - [Deployment prerequisites](#deployment-prerequisites)
+  - [Adapting the deployment to another environment](#adapting-the-deployment-to-another-environment)
 - [Run the platform](#run-the-platform)
-- [Application and Grafana access](#application-and-grafana-access)
-- [Clean up temporary resources](#clean-up-temporary-resources)
+  - [Application and Grafana access](#application-and-grafana-access)
+  - [Clean up temporary resources](#clean-up-temporary-resources)
 - [Validation and evidence](#validation-and-evidence)
+  - [v1.4.3 validation](#v143-validation)
+  - [Healthy operation](#healthy-operation)
+  - [Controlled failure and recovery](#controlled-failure-and-recovery)
+  - [v1.4.2 performance baseline (historical)](#v142-performance-baseline-historical)
+  - [Workload metrics during testing](#workload-metrics-during-testing)
 - [Engineering decisions and lessons](#engineering-decisions-and-lessons)
 - [Security and limitations](#security-and-limitations)
 - [Next steps](#next-steps)
 - [Repository guide](#repository-guide)
+- [Related documentation](#related-documentation)
 
 ## Project evolution
 
@@ -485,13 +497,16 @@ Potential next steps include:
 - `infra/main.bicep` and `infra/modules/` — AKS, ACR, Log Analytics, alerts, Azure Monitor Workspace, and Azure Managed Grafana.
 - `infra/bootstrap/` — temporary agent infrastructure, deployment orchestration, and guarded cleanup.
 - `ansible/` — Linux agent setup and toolchain configuration.
-- [Performance testing notes](docs/performance-testing.md) — profiles, thresholds and measured results.
 - [Performance pipeline](pipelines/performance-k6.yml), [job template](pipelines/templates/k6-test-job.yml) and [profiles](tests/performance/) — optional k6 testing.
 - `azure-pipelines-master.yml` and `pipelines/` — Infrastructure → Docker CI → Helm CD orchestration.
 - `AKS/rbac/` and `AKS/helm/` — Kubernetes permissions and the Robot Shop Helm chart.
 - `docs/grafana/` — source-controlled workload and service reliability dashboard definitions.
+
+The upstream [Robot Shop](https://github.com/instana/robot-shop) application is distributed under the included [LICENSE](LICENSE).
+
+## Related documentation
+
+- [Performance testing notes](docs/performance-testing.md) — profiles, thresholds and measured results.
 - [`docs/observability-notes.md`](docs/observability-notes.md) — monitoring architecture, data sources, implementation decisions, validation and operating notes.
 - [Service reliability guide](docs/service-reliability.md) — SLI/SLO definitions, failure and recovery experiment, security and engineering lessons.
 - [Business value](docs/business-value.md) — release-by-release capability-to-value traceability, business relevance and prospective outcome measures.
-
-The upstream [Robot Shop](https://github.com/instana/robot-shop) application is distributed under the included [LICENSE](LICENSE).

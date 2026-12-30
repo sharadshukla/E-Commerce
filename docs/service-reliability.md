@@ -6,6 +6,21 @@ v1.4.3 adds gateway-observed service-level indicators (SLIs), service-level obje
 
 See [business value: service reliability](business-value.md#v143-focus--service-reliability) for the organizational implications, proposed operational decisions and measurement boundaries.
 
+## Contents
+
+- [At a glance](#at-a-glance)
+- [1. Architecture and telemetry](#1-architecture-and-telemetry)
+- [2. Secure and repeatable dashboard integration](#2-secure-and-repeatable-dashboard-integration)
+- [3. Reading the reliability dashboard](#3-reading-the-reliability-dashboard)
+- [4. Experiment evidence: healthy operation](#4-experiment-evidence-healthy-operation)
+- [5. Controlled failure and recovery experiment](#5-controlled-failure-and-recovery-experiment)
+  - [Reproduce safely](#reproduce-safely)
+  - [Observed failure-window metrics](#observed-failure-window-metrics)
+  - [Compare the observations](#compare-the-observations)
+- [6. Engineering lessons and production relevance](#6-engineering-lessons-and-production-relevance)
+- [7. Validation boundaries and next steps](#7-validation-boundaries-and-next-steps)
+- [Related documentation](#related-documentation)
+
 ## At a glance
 
 | Capability | Verified evidence |
@@ -257,4 +272,9 @@ Not established: production capacity, all-route test coverage, sustained product
 
 Future enhancements include richer API journeys, fixed SLO evaluation periods, burn-rate alerting and broader service instrumentation where justified. GitOps, ephemeral agents and Zero Trust access are separate roadmap items.
 
-Related: [root README](../README.md) · [observability notes](observability-notes.md) · [performance testing](performance-testing.md).
+## Related documentation
+
+- [Root README](../README.md) — platform overview and architecture.
+- [Observability notes](observability-notes.md) — telemetry collection and dashboard integration.
+- [Performance testing](performance-testing.md) — k6 profiles and test measurements.
+- [Business value](business-value.md#v143-focus--service-reliability) — organizational implications of service reliability.

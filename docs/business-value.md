@@ -2,18 +2,9 @@
 
 > From repeatable Azure infrastructure to evidence-based service reliability: how each engineering milestone addresses an organizational need, reduces an operational risk, or enables a better decision.
 
-## Executive summary
-
-This project uses the open-source Robot Shop application as a representative distributed workload. Its purpose is to demonstrate the engineering of an Azure cloud platform and the operational capabilities needed to run it, rather than to build or operate a commercial storefront.
-
-The platform has evolved through eight milestones: infrastructure reproducibility, build automation, controlled delivery, orchestration and cleanup, centralized operational visibility, workload monitoring, performance testing, and finally service reliability engineering.
-
-**v1.4.3 closes an important visibility gap:** a healthy-looking cluster, fast successful requests and a passed test do not necessarily mean that customers can use an application reliably. The controlled Catalogue experiment makes that distinction measurable. This is a foundation for operating decisions based on the service experience rather than infrastructure indicators alone.
-
-The business benefits described here are **enabled or potential benefits**, not observed financial returns, production customer outcomes or enterprise compliance certifications. Evidence of technical capability is separated from proposed business outcome measures throughout.
-
 ## Contents
 
+- [Executive summary](#executive-summary)
 - [Value creation framework](#value-creation-framework)
 - [Platform evolution and cumulative value](#platform-evolution-and-cumulative-value)
 - [Business value by release](#business-value-by-release)
@@ -26,6 +17,16 @@ The business benefits described here are **enabled or potential benefits**, not 
 - [Trade-offs and boundaries](#trade-offs-and-boundaries)
 - [Future value opportunities](#future-value-opportunities)
 - [Sources and document maintenance](#sources-and-document-maintenance)
+
+## Executive summary
+
+This project uses the open-source Robot Shop application as a representative distributed workload. Its purpose is to demonstrate the engineering of an Azure cloud platform and the operational capabilities needed to run it, rather than to build or operate a commercial storefront.
+
+The platform has evolved through eight milestones: infrastructure reproducibility, build automation, controlled delivery, orchestration and cleanup, centralized operational visibility, workload monitoring, performance testing, and finally service reliability engineering.
+
+**v1.4.3 closes an important visibility gap:** a healthy-looking cluster, fast successful requests and a passed test do not necessarily mean that customers can use an application reliably. The controlled Catalogue experiment makes that distinction measurable. This is a foundation for operating decisions based on the service experience rather than infrastructure indicators alone.
+
+The business benefits described here are **enabled or potential benefits**, not observed financial returns, production customer outcomes or enterprise compliance certifications. Evidence of technical capability is separated from proposed business outcome measures throughout.
 
 ## Value creation framework
 

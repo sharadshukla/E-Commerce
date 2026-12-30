@@ -11,6 +11,8 @@ See [business value: performance confidence](business-value.md#cross-release-cap
 - [Running tests](#running-tests)
 - [Results and interpretation](#results-and-interpretation)
 - [Observed results](#observed-results)
+  - [v1.4.2 baseline](#v142-baseline)
+  - [v1.4.3 validation results](#v143-validation-results)
 - [Correlating with AKS metrics and reliability](#correlating-with-aks-metrics-and-reliability)
 - [Engineering decisions](#engineering-decisions)
 - [Validation status](#validation-status)
