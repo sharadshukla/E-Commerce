@@ -1,4 +1,8 @@
-# Performance testing
+# Performance testing — through v1.4.3
+
+The v1.4.2 k6 workflow remains unchanged in purpose. v1.4.3 adds an independent gateway-observed reliability view to correlate test results with workload health and HTTP service-level indicators.
+
+See [business value: performance confidence](business-value.md#cross-release-capability-and-value-matrix) for the release-risk and delivery-efficiency implications of repeatable performance testing.
 
 ## Contents
 
@@ -7,7 +11,7 @@
 - [Running tests](#running-tests)
 - [Results and interpretation](#results-and-interpretation)
 - [Observed results](#observed-results)
-- [Correlating with AKS metrics](#correlating-with-aks-metrics)
+- [Correlating with AKS metrics and reliability](#correlating-with-aks-metrics-and-reliability)
 - [Engineering decisions](#engineering-decisions)
 - [Validation status](#validation-status)
 
@@ -36,7 +40,7 @@ Ramping profiles use a 15s graceful ramp-down. Smoke thresholds are `http_req_fa
 
 Configure the platform prerequisites in the [root README](../README.md#deployment-prerequisites). Register `ecommerce-performance-testing` with [performance-k6.yml](../pipelines/performance-k6.yml) in the same Azure DevOps project. Authorize the pipeline to use `sc-az-ecommerce-wif`; its identity needs permission to obtain AKS user credentials and read the `robot-shop` web Service. The agent needs Azure CLI, PowerShell, `kubectl`, `kubelogin`, Docker and network access to the application and `grafana/k6:2.4.0` image.
 
-**Mode A:** From a clean, pushed checkout, run `./infra/bootstrap/infra-deploy.ps1 -PerformanceTests all` in PowerShell. Use `smoke,load` or another comma-separated selection for a subset. The default `none` skips the performance pipeline. The bootstrap queues one run at the checked-out commit after deployment and dashboard import, waits for it, and reports the outcome. A performance failure leaves infrastructure deployed for investigation and cleanup.
+**Mode A:** From a clean, pushed checkout, run `./infra/bootstrap/infra-deploy.ps1 -PerformanceTests all` in PowerShell. Use `smoke,load` or another comma-separated selection for a subset. The default `none` skips the performance pipeline. The bootstrap queues one run at the checked-out commit after deployment and both dashboard imports, waits for it, and reports the outcome. A performance failure leaves infrastructure deployed for investigation and cleanup.
 
 **Mode B:** In Azure DevOps, run the performance pipeline against an existing deployment. Select one or more of `runSmoke`, `runLoad`, `runStress`, `runSpike`; all default to false. Selecting none produces an invalid empty job graph. The self-hosted agent must be online and the application reachable; cleanup removes the temporary agent. A standalone run uses the selected source revision, which must contain the test files and pipeline templates.
 
@@ -50,7 +54,9 @@ Each selected job publishes `k6-<type>-results` containing `<type>-test-results.
 
 ## Observed results
 
-The supplied k6 summaries recorded the following results for the shared HTTP journey. Values are rounded; p95 is measured in milliseconds. Each profile passed its configured HTTP failure, latency and check thresholds.
+### v1.4.2 baseline
+
+The supplied v1.4.2 k6 summaries recorded the following results for the shared HTTP journey. Values are rounded; p95 is measured in milliseconds. Each profile passed its configured HTTP failure, latency and check thresholds.
 
 | Profile | Peak VUs | HTTP requests | Requests/s | p95 (ms) | HTTP failures | Checks passed |
 |---|---:|---:|---:|---:|---:|---:|
@@ -63,11 +69,51 @@ Smoke checks basic reachability with one virtual user. Load establishes a baseli
 
 A check is one assertion, not one HTTP request; the journey makes four requests and seven assertions per iteration. The summaries show 100% of assertions passed and zero failed HTTP requests. The stress profile reached its configured ceiling without crossing a threshold; it did not identify the system's maximum capacity. Results depend on the test environment and load generator and should not be generalized to production.
 
-The deployment summaries in the [README](../README.md#validation-and-evidence) show the default no-test path and smoke/load selection (2/2 passed). The Azure DevOps job and artifact figures show the standalone four-profile run with four text/JSON artifact pairs. The deployment-integrated all-four selection also completed successfully during release validation; no separate screenshot was retained. The per-profile measurements above come from the saved k6 summaries.
+The historical deployment summaries in the [README](../README.md#v142-performance-baseline-historical) show the default no-test path and smoke/load selection (2/2 passed). The Azure DevOps job and artifact figures show the standalone four-profile run with four text/JSON artifact pairs. The deployment-integrated all-four selection also completed successfully during release validation; no separate screenshot was retained. The per-profile measurements above come from the saved k6 summaries.
 
-## Correlating with AKS metrics
+### v1.4.3 validation results
 
-Use the [workload dashboard](grafana/ecommerce-aks-workload-dashboard.json) in Azure Managed Grafana to inspect Ready Pods, CPU by pod, memory by pod and container restarts during the test window. Managed Prometheus supplies these Kubernetes metrics through Azure Monitor Workspace. k6 reports remain pipeline artifacts; there is no direct k6 ingestion into Grafana. Stable pods alone do not establish application capacity. See [observability notes](observability-notes.md) for the metrics and logging paths.
+| Run | Peak VUs | Iterations | HTTP requests | Client P95 | Checks passed | HTTP failures |
+|---|---:|---:|---:|---:|---:|---:|
+| Integrated smoke (Mode A) | 1 | 30 | 120 | 6.93 ms | 210/210 | 0 |
+| Standalone load (Mode B) | 20 | 2,637 | 10,548 | 9.07 ms | 18,459/18,459 | 0 |
+
+Both passed their configured test thresholds. Standalone smoke also passed; its gateway dashboard displayed 90 eligible API requests. See the [standalone smoke snapshot](images/v143-reliability-standalone-smoke.png). Stress/spike results above are retained historical v1.4.2 measurements, not newly asserted v1.4.3 runs.
+
+## Correlating with AKS metrics and reliability
+
+Use three complementary observation points:
+
+| Signal | Question answered | Measurement scope |
+|---|---|---|
+| k6 test summaries | Did the scripted journey meet test thresholds? | Client-side HTTP requests and checks |
+| Managed Prometheus workload dashboard | How did CPU, memory, restarts and readiness behave? | Kubernetes workloads |
+| Log Analytics reliability dashboard | How did recorded gateway API responses meet the demonstration objectives? | Classified gateway HTTP events in the selected time window |
+
+~~~mermaid
+flowchart LR
+    K["k6 client"] --> W["NGINX gateway"]
+    W --> S["Robot Shop APIs"]
+    K --> A["Text / JSON test artifacts"]
+    W --> L["ContainerLogV2 / KQL"]
+    S --> P["Prometheus / PromQL"]
+    L --> G["Grafana reliability"]
+    P --> H["Grafana workload health"]
+~~~
+
+![Load test workload chart showing increased CPU activity with steady ready pod count](images/v143-workloads-standalone-load.png)
+
+*Figure 1 — Standalone load workload view. CPU use increased while visible memory remained broadly stable. No production capacity claim follows from this chart.*
+
+![Load test reliability dashboard showing zero failed API requests and 7 ms gateway P95](images/v143-reliability-standalone-load.png)
+
+*Figure 2 — Gateway view of the load window: catalogue 5,276 plus user 2,638 gives 7,914 eligible API requests; 100% success and 100% latency compliance.*
+
+The 10,548 client requests include homepage requests (one per iteration); expected in-scope gateway requests from k6 alone are 7,911. The original gateway snapshot total is three higher, not independently attributed to a specific source. An [additional load snapshot](images/v143-reliability-standalone-load-exact-count.png) displays exactly 7,911 eligible API requests (5,274 catalogue and 2,637 user), matching the expected count numerically. Both snapshots show zero failures and 7 ms P95; their exact time ranges and request-level matching are not established. The gateway P95 measures successful API request duration at NGINX; k6 P95 measures client request duration for its full test population. Do not subtract or equate the two percentiles.
+
+The four-profile test thresholds and the demonstration SLOs answer different questions. A k6 profile can meet its 2,000 ms P95 criterion without meeting the gateway's 95%-within-500-ms target; HTTP success and latency are evaluated independently. Unexercised routes have no reliability observations. See [observability notes](observability-notes.md) and [service reliability](service-reliability.md) for definitions and the failure experiment.
+
+k6 reports remain pipeline artifacts, not directly ingested into Grafana.
 
 ## Engineering decisions
 
@@ -78,4 +124,6 @@ Use the [workload dashboard](grafana/ecommerce-aks-workload-dashboard.json) in A
 
 ## Validation status
 
-The no-test, smoke/load and all-four deployment-integrated paths completed successfully during release validation. The standalone four-profile pipeline completed and published four artifacts; the saved summaries meet the configured thresholds. The workload dashboard displayed live metrics. Representative screenshots and the validation status of each path are consolidated in the [README](../README.md#validation-and-evidence).
+v1.4.2 verified the default no-test path, smoke/load and all-four integrated selections, and a standalone four-profile pipeline with separate artifacts. v1.4.3 verified fresh automated deployment with Mode A smoke, Mode B smoke/load, both Grafana dashboards and manual controlled failure/recovery. The controlled failure is not a fifth k6 profile and not an automatic pipeline gate.
+
+See [release validation](../README.md#validation-and-evidence) and the [service reliability experiment](service-reliability.md#5-controlled-failure-and-recovery-experiment).
