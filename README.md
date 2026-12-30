@@ -303,7 +303,7 @@ The repository currently uses project-specific configuration rather than a singl
 | Azure DevOps organization, project, repository URL, pipeline and agent-pool names | [Bootstrap](infra/bootstrap/infra-deploy.ps1), [cleanup](infra/bootstrap/infra-cleanup.ps1), master and performance pipeline definitions, and agent bootstrap configuration. |
 | Subscription, region, resource groups and Azure resource names | Bootstrap, cleanup, Bicep parameters and pipeline variables. Choose a globally unique ACR name and keep its login server and image references aligned. |
 | Key Vault name, secret name, SSH key and agent registration | Bootstrap and agent configuration; align the guarded cleanup inventory with the new environment. |
-| Service connections, Entra group object IDs, and role grants | Azure DevOps pipeline variables and authorization, Azure RBAC, and [Kubernetes RBAC](AKS/rbac/). Configure these for the target tenant and project; do not reuse personal credentials or IDs. |
+| Service connections, Entra group object IDs, and role grants | Azure DevOps pipeline variables and authorization, Azure RBAC, and [Kubernetes RBAC](AKS/rbac/). Set the principal object ID in [helm-deployer-rolebinding.yaml](AKS/rbac/helm-deployer-rolebinding.yaml) to the target environment's Helm service principal, matching the identity used by the Helm connection. Configure the other grants for the target tenant and project. |
 | Workspace names and dashboard data-source UIDs | Bicep monitoring modules, pipeline settings, [workload JSON](docs/grafana/ecommerce-aks-workload-dashboard.json) and [reliability JSON](docs/grafana/ecommerce-aks-reliability-dashboard.json). Keep data-source references consistent; the bootstrap resolves the reliability dashboard’s Log Analytics resource ID at runtime. |
 
 Review the cleanup preview against the target subscription before execution. Eligible prerequisite provisioning is a future automation enhancement; privileged role grants, group membership and secret entry remain under explicit administrative control.
@@ -311,6 +311,8 @@ Review the cleanup preview against the target subscription before execution. Eli
 ## Run the platform
 
 Use a clean `main` checkout after the release has been merged. Sign in to Azure and configure Azure DevOps CLI authentication for the project before starting the bootstrap.
+
+Full infrastructure deployment expects a fresh environment. The pipeline deliberately stops if AKS Managed Prometheus is already enabled, so an existing monitoring configuration is not silently reused. For repeat tests against a running deployment, use the standalone [performance testing pipeline](pipelines/performance-k6.yml) (Mode B); the application and self-hosted agent must remain available.
 
 ~~~powershell
 git switch main
@@ -477,7 +479,6 @@ Separating performance testing from provisioning allows repeat runs against an e
 - Dashboard import is a local post-pipeline step and requires the signed-in Azure CLI user to have Grafana Admin access.
 - Reliability is based on recorded NGINX gateway responses, not comprehensive distributed tracing, full checkout, internal service health or client requests that never reach the gateway.
 - The selected-window SLOs are demonstration targets. No production SLA, fixed reporting window, automated burn-rate alert, latency-only failure experiment or automated remediation has been validated.
-- The Bicep build reported a secure-to-insecure module parameter warning for the alert email. Align the module parameter security annotations in a future maintenance change; do not place sensitive values in deployment logs.
 - Review Azure costs while resources are running and use the preview-first cleanup before deleting them.
 
 ## Next steps
