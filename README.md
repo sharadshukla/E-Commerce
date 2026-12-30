@@ -507,6 +507,6 @@ The upstream [Robot Shop](https://github.com/instana/robot-shop) application is 
 ## Related documentation
 
 - [Performance testing notes](docs/performance-testing.md) — profiles, thresholds and measured results.
-- [`docs/observability-notes.md`](docs/observability-notes.md) — monitoring architecture, data sources, implementation decisions, validation and operating notes.
+- [Observability notes](docs/observability-notes.md) — monitoring architecture, data sources, implementation decisions, validation and operating notes.
 - [Service reliability guide](docs/service-reliability.md) — SLI/SLO definitions, failure and recovery experiment, security and engineering lessons.
 - [Business value](docs/business-value.md) — release-by-release capability-to-value traceability, business relevance and prospective outcome measures.
